@@ -309,7 +309,7 @@ export class SettingsPanel {
     actions.style.cssText = 'display:flex;gap:8px;margin-top:8px;';
 
     const addBtn = document.createElement('button');
-    addBtn.className   = 'btn-reset';
+    addBtn.className   = 'btn-set';
     addBtn.textContent = '+ Add Input';
     addBtn.addEventListener('click', () => {
       this._gpioInputs.push({ gpio: 0, label: '', signal: '' });

@@ -11,12 +11,13 @@ export class DragGrid {
    * @param {function}      onUpdate     — called after every committed layout change
    * @param {function}      onSelect     — called with gaugeId when user clicks a gauge
    */
-  constructor(root, layout, onUpdate, onSelect, onDelete) {
-    this._root     = root;
-    this._layout   = layout;
-    this._onUpdate = onUpdate;
-    this._onSelect = onSelect;
-    this._onDelete = onDelete;
+  constructor(root, layout, onUpdate, onSelect, onDelete, onDuplicate) {
+    this._root        = root;
+    this._layout      = layout;
+    this._onUpdate    = onUpdate;
+    this._onSelect    = onSelect;
+    this._onDelete    = onDelete;
+    this._onDuplicate = onDuplicate;
     this._overlays = new Map(); // gaugeId -> overlay div
     this._boundResize = () => this._repositionAll();
   }
@@ -151,6 +152,15 @@ export class DragGrid {
     chip.textContent = def.pos ? (def.config?.id ?? 'indicator') : (def.signal ?? def.type);
     overlay.appendChild(chip);
 
+    const dupeBtn = document.createElement('button');
+    dupeBtn.className   = 'gauge-dupe-btn';
+    dupeBtn.textContent = '⧉';
+    dupeBtn.title       = 'Duplicate gauge';
+    dupeBtn.addEventListener('pointerdown', (e) => { e.stopPropagation(); e.preventDefault(); });
+    dupeBtn.addEventListener('pointerup',   (e) => e.stopPropagation());
+    dupeBtn.addEventListener('click',       (e) => { e.stopPropagation(); if (this._onDuplicate) this._onDuplicate(def.id); });
+    overlay.appendChild(dupeBtn);
+
     const deleteBtn = document.createElement('button');
     deleteBtn.className = 'gauge-delete-btn';
     deleteBtn.textContent = '🗑';
@@ -177,7 +187,7 @@ export class DragGrid {
       let startX = 0, startY = 0;   // pos.x/y at drag start
 
       overlay.addEventListener('pointerdown', (e) => {
-        if (e.target === resizeHandle || e.target === deleteBtn) return;
+        if (e.target === resizeHandle || e.target === deleteBtn || e.target === dupeBtn) return;
         e.preventDefault();
         overlay.setPointerCapture(e.pointerId);
         dragging  = true; hasMoved = false;
@@ -243,7 +253,7 @@ export class DragGrid {
       let dragRowOffset = 0;
 
       overlay.addEventListener('pointerdown', (e) => {
-        if (e.target === resizeHandle || e.target === deleteBtn) return;
+        if (e.target === resizeHandle || e.target === deleteBtn || e.target === dupeBtn) return;
         e.preventDefault();
         overlay.setPointerCapture(e.pointerId);
         dragging  = true; hasMoved = false;

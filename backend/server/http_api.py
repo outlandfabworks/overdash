@@ -32,6 +32,7 @@ import json
 import logging
 import re
 import secrets
+import uuid
 from pathlib import Path
 
 from aiohttp import web
@@ -39,7 +40,13 @@ from aiohttp import web
 log = logging.getLogger("http_api")
 
 _SAFE_NAME    = re.compile(r'^[\w\-]{1,64}$')
+_SAFE_ASSET   = re.compile(r'^[\w\-. ]{1,128}$')
 _TOKEN_MARKER = b'__PIDASH_TOKEN__'   # placeholder replaced in index.html at serve time
+
+_ALLOWED_IMAGE_TYPES = {
+    'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/svg+xml',
+}
+_ASSET_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
 
 
 # ── Token management ──────────────────────────────────────────────────────────
@@ -92,13 +99,22 @@ def create_app(bus, project_root: Path, odometer=None, gpio_source=None,
     app.router.add_get("/api/layout/{name}",  _get_layout)
     app.router.add_get("/api/gpio_inputs",    _get_gpio_inputs)
     app.router.add_get("/api/simulate",       _get_simulate)
+    app.router.add_get("/api/assets",         _get_assets)
 
     # Auth-required (writes)
-    app.router.add_put ("/api/layout/{name}",  _put_layout)
-    app.router.add_post("/api/reset_trip",     _reset_trip)
-    app.router.add_post("/api/set_odometer",   _set_odometer)
-    app.router.add_put ("/api/gpio_inputs",    _put_gpio_inputs)
-    app.router.add_post("/api/simulate",       _post_simulate)
+    app.router.add_put   ("/api/layout/{name}",    _put_layout)
+    app.router.add_delete("/api/layout/{name}",    _delete_layout)
+    app.router.add_post  ("/api/reset_trip",        _reset_trip)
+    app.router.add_post  ("/api/set_odometer",      _set_odometer)
+    app.router.add_put   ("/api/gpio_inputs",       _put_gpio_inputs)
+    app.router.add_post  ("/api/simulate",          _post_simulate)
+    app.router.add_post  ("/api/assets",            _post_assets)
+    app.router.add_delete("/api/assets/{name}",     _delete_asset)
+
+    # Serve uploaded gauge face images (must come before the root static handler)
+    assets_dir = project_root / "data" / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    app.router.add_static("/assets", assets_dir, show_index=False)
 
     # Serve index.html with token injected, then static files
     frontend = project_root / "frontend"
@@ -149,6 +165,19 @@ async def _get_gpio_inputs(request: web.Request) -> web.Response:
 
 
 # ── Auth-required endpoints ───────────────────────────────────────────────────
+
+async def _delete_layout(request: web.Request) -> web.Response:
+    _require_auth(request)
+    name = request.match_info["name"]
+    if not _SAFE_NAME.match(name):
+        raise web.HTTPBadRequest(reason="Invalid layout name")
+    path = request.app["root"] / "configs" / "layouts" / f"{name}.json"
+    if not path.exists():
+        raise web.HTTPNotFound()
+    path.unlink()
+    log.info("Layout deleted: %s", name)
+    return web.json_response({"status": "ok"})
+
 
 async def _put_layout(request: web.Request) -> web.Response:
     _require_auth(request)
@@ -250,6 +279,73 @@ async def _post_simulate(request: web.Request) -> web.Response:
         "enabled": enabled,
         "sources": list(sources.keys()),
     })
+
+
+async def _get_assets(request: web.Request) -> web.Response:
+    assets_dir = request.app["root"] / "data" / "assets"
+    if not assets_dir.exists():
+        return web.json_response([])
+    files = sorted(
+        (f for f in assets_dir.iterdir() if f.is_file()),
+        key=lambda p: p.stat().st_mtime, reverse=True,
+    )
+    return web.json_response([
+        {"name": f.name, "url": f"/assets/{f.name}", "size": f.stat().st_size}
+        for f in files
+    ])
+
+
+async def _post_assets(request: web.Request) -> web.Response:
+    _require_auth(request)
+    assets_dir = request.app["root"] / "data" / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    reader = await request.multipart()
+    field  = await reader.next()
+    if field is None or field.name != "file":
+        raise web.HTTPBadRequest(reason="Expected multipart field 'file'")
+
+    content_type = field.headers.get("Content-Type", "application/octet-stream")
+    if content_type not in _ALLOWED_IMAGE_TYPES:
+        raise web.HTTPBadRequest(reason=f"Unsupported type: {content_type}")
+
+    # Build a safe filename: short UUID prefix + sanitised original name
+    ext  = {
+        "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
+        "image/gif": ".gif",  "image/svg+xml": ".svg",
+    }.get(content_type, ".bin")
+    orig = re.sub(r"[^\w\-.]", "_", field.filename or "image")[:48]
+    if not orig.lower().endswith(ext):
+        orig = orig + ext
+    name = f"{uuid.uuid4().hex[:8]}_{orig}"
+    path = assets_dir / name
+
+    data = bytearray()
+    while True:
+        chunk = await field.read_chunk(8192)
+        if not chunk:
+            break
+        data.extend(chunk)
+        if len(data) > _ASSET_MAX_BYTES:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=_ASSET_MAX_BYTES, actual_size=len(data))
+
+    path.write_bytes(data)
+    log.info("Asset uploaded: %s (%d bytes)", name, len(data))
+    return web.json_response({"url": f"/assets/{name}", "name": name})
+
+
+async def _delete_asset(request: web.Request) -> web.Response:
+    _require_auth(request)
+    name = request.match_info["name"]
+    if not _SAFE_ASSET.match(name):
+        raise web.HTTPBadRequest(reason="Invalid asset name")
+    path = request.app["root"] / "data" / "assets" / name
+    if not path.is_file():
+        raise web.HTTPNotFound()
+    path.unlink()
+    log.info("Asset deleted: %s", name)
+    return web.json_response({"status": "ok"})
 
 
 async def run_server(bus, project_root: Path, host: str, port: int,

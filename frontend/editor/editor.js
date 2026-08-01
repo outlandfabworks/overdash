@@ -37,6 +37,7 @@ export class Editor {
       (l, silent) => this._onLayoutUpdate(l, silent),
       (id) => this._onGaugeSelect(id),
       (id) => this._onGaugeDelete(id),
+      (id) => this._onGaugeDuplicate(id),
     );
 
     this._toggleBtn = this._buildToggleButton();
@@ -49,6 +50,8 @@ export class Editor {
 
   activate() {
     this._active = true;
+    this._toggleBtn.style.opacity     = '1';
+    clearTimeout(this._dimTimer);
     this._toggleBtn.title = 'Exit edit mode';
     this._toggleBtn.style.background = 'rgba(0,230,118,0.15)';
     this._toggleBtn.style.borderColor = '#00e676';
@@ -110,8 +113,9 @@ export class Editor {
   deactivate() {
     this._active = false;
     this._toggleBtn.title = 'Edit layout';
-    this._toggleBtn.style.background = '';
+    this._toggleBtn.style.background  = '';
     this._toggleBtn.style.borderColor = '';
+    this._resetDim?.(); // restart idle-dim countdown
 
     this._toolbar?.remove();
     this._toolbar = null;
@@ -119,6 +123,7 @@ export class Editor {
     if (this._keyHandler) { document.removeEventListener('keydown', this._keyHandler); this._keyHandler = null; }
     this._undoBtn = null; this._redoBtn = null; this._saveBtn = null;
 
+    clearTimeout(this._gaugeRebuildTimer);
     this._palette.hide();
     this._props.hide();
     this._dragGrid.detach();
@@ -149,6 +154,19 @@ export class Editor {
       box-shadow: 0 2px 12px rgba(0,0,0,0.4);
     `;
     btn.addEventListener('click', () => this.toggle());
+
+    // Fade to low opacity after 8 s of no touch/pointer activity
+    const startDim = () => {
+      clearTimeout(this._dimTimer);
+      if (!this._active) {
+        this._dimTimer = setTimeout(() => { btn.style.opacity = '0.2'; }, 8000);
+      }
+    };
+    this._resetDim = () => { btn.style.opacity = '1'; startDim(); };
+    document.addEventListener('pointermove', this._resetDim, { passive: true });
+    document.addEventListener('pointerdown', this._resetDim, { passive: true });
+    this._resetDim();
+
     return btn;
   }
 
@@ -219,33 +237,50 @@ export class Editor {
     };
     setDimVisible(!!this._layout.meta?.bg_image);
 
-    bgImgInput.addEventListener('change', () => {
-      const file = bgImgInput.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const dataUrl = e.target.result;
-        if (!this._layout.meta) this._layout.meta = {};
-        this._layout.meta.bg_image = dataUrl;
-        this._applyBgImage(dataUrl);
-        bgImgBtn.textContent = 'Change IMG';
-        setDimVisible(true);
-      };
-      reader.readAsDataURL(file);
-    });
-    bgImgBtn.addEventListener('click', () => bgImgInput.click());
-    if (this._layout.meta?.bg_image) {
-      const clearBtn = document.createElement('button');
-      clearBtn.className   = 'tb-btn danger';
-      clearBtn.textContent = '✕ IMG';
-      clearBtn.addEventListener('click', () => {
+    let bgClearBtn = null;
+    const makeBgClearBtn = () => {
+      bgClearBtn = document.createElement('button');
+      bgClearBtn.className   = 'tb-btn danger';
+      bgClearBtn.textContent = '✕ IMG';
+      bgClearBtn.addEventListener('click', () => {
         delete this._layout.meta.bg_image;
         this._applyBgImage(null);
-        clearBtn.remove();
+        bgClearBtn.remove();
+        bgClearBtn = null;
         bgImgBtn.textContent = '+ BG IMG';
         setDimVisible(false);
       });
-      bar.appendChild(clearBtn);
+    };
+
+    bgImgInput.addEventListener('change', async () => {
+      const file = bgImgInput.files[0];
+      if (!file) return;
+      bgImgBtn.textContent = 'Uploading…';
+      bgImgBtn.disabled    = true;
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        const res  = await authFetch(`${this._apiBase}/api/assets`, { method: 'POST', body: fd });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        if (!this._layout.meta) this._layout.meta = {};
+        this._layout.meta.bg_image = data.url;
+        this._applyBgImage(data.url);
+        bgImgBtn.textContent = 'Change IMG';
+        setDimVisible(true);
+        if (!bgClearBtn) { makeBgClearBtn(); bar.insertBefore(bgClearBtn, bgImgBtn); }
+      } catch (err) {
+        this._toast(`✗ Upload failed: ${err.message}`, false);
+        bgImgBtn.textContent = this._layout.meta?.bg_image ? 'Change IMG' : '+ BG IMG';
+      } finally {
+        bgImgBtn.disabled = false;
+        bgImgInput.value  = '';
+      }
+    });
+    bgImgBtn.addEventListener('click', () => bgImgInput.click());
+    if (this._layout.meta?.bg_image) {
+      makeBgClearBtn();
+      bar.appendChild(bgClearBtn);
     }
     bar.appendChild(bgImgBtn);
     bar.appendChild(bgImgInput);
@@ -301,8 +336,8 @@ export class Editor {
     resetBtn.className = 'tb-btn danger';
     resetBtn.textContent = 'Reset';
     resetBtn.title = 'Discard all changes and restore layout to when you opened the editor';
-    resetBtn.addEventListener('click', () => {
-      if (!confirm('Reset layout to the state it was in when you opened the editor?')) return;
+    resetBtn.addEventListener('click', async () => {
+      if (!await this._confirm('Reset layout to the state it was in when you opened the editor?')) return;
       const restored = JSON.parse(this._snapshot);
       Object.keys(this._layout).forEach(k => delete this._layout[k]);
       Object.assign(this._layout, restored);
@@ -354,6 +389,13 @@ export class Editor {
     saveBtn.addEventListener('click', () => this._save(saveBtn));
     this._saveBtn = saveBtn;
     bar.appendChild(saveBtn);
+
+    const saveAsBtn = document.createElement('button');
+    saveAsBtn.className   = 'tb-btn';
+    saveAsBtn.textContent = 'Save as…';
+    saveAsBtn.title       = 'Save a copy under a new name';
+    saveAsBtn.addEventListener('click', () => this._saveAs(saveAsBtn));
+    bar.appendChild(saveAsBtn);
 
     const doneBtn = document.createElement('button');
     doneBtn.className = 'tb-btn';
@@ -455,11 +497,14 @@ export class Editor {
   }
 
   _onGaugeChange(def) {
-    // Gauge config changed via properties panel — rebuild to reflect
-    this._manager.rebuild(this._layout);
-    this._dragGrid.detach();
-    this._dragGrid.attach(this._manager.getWrappers());
-    this._dragGrid.updateSelected(def.id);
+    this._markUnsaved();
+    clearTimeout(this._gaugeRebuildTimer);
+    this._gaugeRebuildTimer = setTimeout(() => {
+      this._manager.rebuild(this._layout);
+      this._dragGrid.detach();
+      this._dragGrid.attach(this._manager.getWrappers());
+      this._dragGrid.updateSelected(def.id);
+    }, 150);
   }
 
   _onGaugeDelete(id) {
@@ -467,6 +512,23 @@ export class Editor {
     this._props.hide();
     this._selected = null;
     this._onLayoutUpdate(this._layout);
+  }
+
+  _onGaugeDuplicate(id) {
+    const orig = this._layout.gauges.find(g => g.id === id);
+    if (!orig) return;
+    const clone = JSON.parse(JSON.stringify(orig));
+    clone.id = `${orig.type}_${Date.now()}`;
+    if (clone.grid) {
+      const cols   = this._layout.grid.columns;
+      const span   = clone.grid.colspan || 1;
+      clone.grid   = { ...clone.grid, col: Math.min(clone.grid.col + span, cols - span) };
+    } else if (clone.pos) {
+      clone.pos = { ...clone.pos, x: Math.min(clone.pos.x + 2, 90), y: Math.min(clone.pos.y + 2, 90) };
+    }
+    this._layout.gauges.push(clone);
+    this._onLayoutUpdate(this._layout);
+    this._onGaugeSelect(clone.id);
   }
 
   _onGaugeAdd(def) {
@@ -551,6 +613,66 @@ export class Editor {
     this._toast(toastMsg, toastOk);
   }
 
+  _saveAs(anchor) {
+    document.getElementById('save-as-popup')?.remove();
+
+    const popup = document.createElement('div');
+    popup.id = 'save-as-popup';
+    popup.style.cssText = `
+      position:fixed; z-index:9999;
+      background:#1a1a2e; border:1px solid rgba(255,255,255,0.18);
+      border-radius:8px; padding:14px; min-width:220px;
+      box-shadow:0 6px 24px rgba(0,0,0,0.6);
+      font-family:var(--font-mono); font-size:13px; color:#ccc;
+      display:flex; flex-direction:column; gap:8px;
+    `;
+    const rect = anchor.getBoundingClientRect();
+    popup.style.top  = `${rect.bottom + 6}px`;
+    popup.style.left = `${Math.max(4, rect.left)}px`;
+
+    const input = document.createElement('input');
+    input.type        = 'text';
+    input.value       = this._layoutName;
+    input.placeholder = 'layout-name';
+    input.style.cssText = 'background:#12141e;color:#e0e0e0;border:1px solid rgba(255,255,255,0.2);border-radius:6px;padding:8px 10px;font-family:var(--font-mono);font-size:13px;width:100%;box-sizing:border-box;';
+
+    const okBtn = document.createElement('button');
+    okBtn.className   = 'tb-btn primary';
+    okBtn.textContent = 'Save copy';
+    okBtn.style.width = '100%';
+
+    const doSave = async () => {
+      const raw  = input.value.trim();
+      const name = raw.replace(/[^\w\-]/g, '_').slice(0, 64);
+      if (!name) { input.focus(); return; }
+      popup.remove();
+      const prev = this._layoutName;
+      this._layoutName = name;
+      await this._save(this._saveBtn);
+      // Don't switch away from the current layout name after saving a copy
+      if (name !== prev) this._layoutName = prev;
+    };
+
+    okBtn.addEventListener('click', doSave);
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter')  doSave();
+      if (e.key === 'Escape') popup.remove();
+    });
+
+    popup.append(input, okBtn);
+    document.body.appendChild(popup);
+    input.select();
+    input.focus();
+
+    const close = (e) => {
+      if (!popup.contains(e.target) && e.target !== anchor) {
+        popup.remove();
+        document.removeEventListener('pointerdown', close);
+      }
+    };
+    setTimeout(() => document.addEventListener('pointerdown', close), 0);
+  }
+
   _toast(msg, ok = true) {
     const t = document.createElement('div');
     t.textContent = msg;
@@ -573,6 +695,49 @@ export class Editor {
     setTimeout(() => t.remove(), 2600);
   }
 
+  _confirm(msg) {
+    return new Promise(resolve => {
+      document.getElementById('editor-confirm-modal')?.remove();
+      const overlay = document.createElement('div');
+      overlay.id = 'editor-confirm-modal';
+      overlay.style.cssText = `
+        position:fixed;inset:0;z-index:99999;
+        background:rgba(0,0,0,0.55);
+        display:flex;align-items:center;justify-content:center;
+      `;
+      const box = document.createElement('div');
+      box.style.cssText = `
+        background:#1a1a2e;border:1px solid rgba(255,255,255,0.18);
+        border-radius:10px;padding:22px 24px;max-width:300px;width:90%;
+        box-shadow:0 8px 32px rgba(0,0,0,0.7);
+        font-family:var(--font-mono);color:#ccc;font-size:13px;
+        line-height:1.5;display:flex;flex-direction:column;gap:16px;
+      `;
+      const msgEl = document.createElement('p');
+      msgEl.style.margin = '0';
+      msgEl.textContent = msg;
+      const btnRow = document.createElement('div');
+      btnRow.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'tb-btn'; cancelBtn.textContent = 'Cancel';
+      const okBtn = document.createElement('button');
+      okBtn.className = 'tb-btn danger'; okBtn.textContent = 'Confirm';
+      const done = (v) => { overlay.remove(); document.removeEventListener('keydown', keyH); resolve(v); };
+      cancelBtn.addEventListener('click', () => done(false));
+      okBtn.addEventListener('click',     () => done(true));
+      const keyH = (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); done(false); }
+        if (e.key === 'Enter')  { e.preventDefault(); done(true); }
+      };
+      document.addEventListener('keydown', keyH);
+      btnRow.append(cancelBtn, okBtn);
+      box.append(msgEl, btnRow);
+      overlay.appendChild(box);
+      document.body.appendChild(overlay);
+      okBtn.focus();
+    });
+  }
+
   // ── Export / Import / Load ─────────────────────────────────────────────────
 
   _exportLayout() {
@@ -592,14 +757,14 @@ export class Editor {
     if (!file) return;
     input.value = '';   // reset so the same file can be re-imported
     const reader = new FileReader();
-    reader.onload = (e) => {
+    reader.onload = async (e) => {
       try {
         const imported = JSON.parse(e.target.result);
         // Basic sanity check
         if (!imported.gauges || !imported.grid) {
           throw new Error('Missing required fields (gauges, grid)');
         }
-        if (!confirm(`Load layout "${imported.meta?.name ?? file.name}"? This will replace the current layout.`)) return;
+        if (!await this._confirm(`Load layout "${imported.meta?.name ?? file.name}"? This will replace the current layout.`)) return;
         Object.keys(this._layout).forEach(k => delete this._layout[k]);
         Object.assign(this._layout, imported);
         this._props.hide();
@@ -658,10 +823,13 @@ export class Editor {
     popup.appendChild(heading);
 
     for (const name of layouts) {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;align-items:center;';
+
       const item = document.createElement('div');
       item.textContent = name;
       item.style.cssText = `
-        padding: 10px 16px;
+        flex: 1; padding: 10px 16px;
         cursor: pointer;
         color: ${name === this._layoutName ? '#00e676' : '#ccc'};
         background: ${name === this._layoutName ? 'rgba(0,230,118,0.06)' : 'transparent'};
@@ -669,9 +837,9 @@ export class Editor {
       item.addEventListener('mouseenter', () => { item.style.background = 'rgba(255,255,255,0.06)'; });
       item.addEventListener('mouseleave', () => { item.style.background = name === this._layoutName ? 'rgba(0,230,118,0.06)' : 'transparent'; });
       item.addEventListener('click', async () => {
-        popup.remove();
+        popup.remove(); closeEsc();
         if (name === this._layoutName &&
-            !confirm(`Reload "${name}" from the server? Unsaved changes will be lost.`)) return;
+            !await this._confirm(`Reload "${name}" from the server? Unsaved changes will be lost.`)) return;
         try {
           const res     = await fetch(`${this._apiBase}/api/layout/${name}`);
           const fetched = await res.json();
@@ -687,17 +855,39 @@ export class Editor {
           this._toast(`✗ Failed to load "${name}"`, false);
         }
       });
-      popup.appendChild(item);
+
+      const delBtn = document.createElement('button');
+      delBtn.textContent  = '✕';
+      delBtn.title        = `Delete "${name}"`;
+      delBtn.style.cssText = 'background:none;border:none;color:#555;font-size:14px;cursor:pointer;padding:4px 12px;line-height:1;flex-shrink:0;';
+      delBtn.addEventListener('mouseenter', () => { delBtn.style.color = '#ef5350'; });
+      delBtn.addEventListener('mouseleave', () => { delBtn.style.color = '#555'; });
+      delBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (name === this._layoutName) {
+          this._toast('Cannot delete the currently loaded layout', false); return;
+        }
+        if (!await this._confirm(`Delete layout "${name}"? This cannot be undone.`)) return;
+        try {
+          await authFetch(`${this._apiBase}/api/layout/${name}`, { method: 'DELETE' });
+          row.remove();
+          this._toast(`✓ Deleted "${name}"`, true);
+        } catch {
+          this._toast(`✗ Failed to delete "${name}"`, false);
+        }
+      });
+
+      row.append(item, delBtn);
+      popup.appendChild(row);
     }
 
-    // Close when clicking outside
-    const close = (e) => {
-      if (!popup.contains(e.target) && e.target !== anchorBtn) {
-        popup.remove();
-        document.removeEventListener('pointerdown', close);
-      }
-    };
-    document.addEventListener('pointerdown', close);
+    // Close on click-outside or Escape
+    const closePopup = () => { popup.remove(); document.removeEventListener('pointerdown', outsideClose); document.removeEventListener('keydown', escClose); };
+    const outsideClose = (e) => { if (!popup.contains(e.target) && e.target !== anchorBtn) closePopup(); };
+    const escClose     = (e) => { if (e.key === 'Escape') closePopup(); };
+    const closeEsc = closePopup; // alias used inside click handlers above
+    document.addEventListener('pointerdown', outsideClose);
+    document.addEventListener('keydown', escClose);
     document.body.appendChild(popup);
   }
 }

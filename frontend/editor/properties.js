@@ -1,3 +1,5 @@
+import { authFetch } from '../js/auth.js';
+
 /**
  * PropertiesPanel — slide-in right panel for editing all gauge config
  * properties without writing code. Renders a dynamic form based on gauge
@@ -225,6 +227,46 @@ export class PropertiesPanel {
     return el;
   }
 
+  // Color picker with "Auto" checkbox. When unchecked → null (style default).
+  _colorOrAutoRow(labelText, value, hint, fallback, onchange) {
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'flex:1; display:flex; align-items:center; gap:8px;';
+
+    const chk = document.createElement('input');
+    chk.type    = 'checkbox';
+    chk.checked = value != null;
+    chk.title   = 'Enable custom colour';
+    chk.style.cursor = 'pointer';
+
+    const swatch = document.createElement('input');
+    swatch.type  = 'color';
+    swatch.value = value ?? fallback;
+    swatch.style.opacity        = value != null ? '1' : '0.30';
+    swatch.style.pointerEvents  = value != null ? '' : 'none';
+
+    const autoLbl = document.createElement('span');
+    autoLbl.textContent = value != null ? '' : 'Auto';
+    autoLbl.style.cssText = 'font-size:11px; color:rgba(255,255,255,0.35); white-space:nowrap;';
+
+    chk.addEventListener('change', () => {
+      if (chk.checked) {
+        swatch.style.opacity       = '1';
+        swatch.style.pointerEvents = '';
+        autoLbl.textContent        = '';
+        onchange(swatch.value); this._emit();
+      } else {
+        swatch.style.opacity       = '0.30';
+        swatch.style.pointerEvents = 'none';
+        autoLbl.textContent        = 'Auto';
+        onchange(null); this._emit();
+      }
+    });
+    swatch.addEventListener('input', () => { if (chk.checked) { onchange(swatch.value); this._emit(); } });
+
+    wrap.append(chk, swatch, autoLbl);
+    return this._row(labelText, wrap, hint);
+  }
+
   _signalInput(value, onchange) {
     // Searchable combobox: text input + datalist for autocomplete
     // Works on both mouse and touch; user can type to filter
@@ -450,13 +492,16 @@ export class PropertiesPanel {
   }
 
   _sectionCircularOptions(def) {
-    const sec = this._section('Dial Shape');
     const cfg = def.config;
+
+    // ── Dial shape ──────────────────────────────────────────────
+    const sec = this._section('Dial Shape');
     sec.appendChild(this._row('Style',
       this._selectInput(
         [['oem','OEM (navy/chrome)'],['minimal','Minimal (flat arc)'],['retro','Retro (classic)']],
         cfg.style ?? 'oem',
-        v => { cfg.style = v; })));
+        v => { cfg.style = v; }),
+      'Overall visual theme for this gauge.'));
     sec.appendChild(this._rowUnit(def));
     sec.appendChild(this._row('Start°',
       this._numberInput(cfg.start_angle ?? 225, v => { cfg.start_angle = Math.max(0, Math.min(360, v)); }, { step: 1, min: 0, max: 360 }),
@@ -464,7 +509,119 @@ export class PropertiesPanel {
     sec.appendChild(this._row('Sweep°',
       this._numberInput(cfg.sweep_angle ?? 270, v => { cfg.sweep_angle = Math.max(10, Math.min(360, v)); }, { step: 1, min: 10, max: 360 }),
       'How far the arc spans from start to end, in degrees. 270° is a ¾ circle (typical gauge). 360° makes a full circle.'));
-    return sec;
+
+    // ── Face image ───────────────────────────────────────────────
+    const faceSec = this._section('Face Image');
+
+    // Current image row
+    const imgRow = document.createElement('div');
+    imgRow.className = 'prop-row';
+    imgRow.style.alignItems = 'center';
+
+    const imgLbl = document.createElement('label');
+    imgLbl.textContent = cfg.face_image
+      ? cfg.face_image.split('/').pop()
+      : 'None';
+    imgLbl.style.cssText = 'font-size:11px; color:rgba(255,255,255,0.5); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;';
+
+    const uploadBtn = document.createElement('button');
+    uploadBtn.className    = 'tb-btn';
+    uploadBtn.textContent  = 'Upload';
+    uploadBtn.style.cssText = 'padding:3px 10px; font-size:11px;';
+
+    const removeBtn = document.createElement('button');
+    removeBtn.className    = 'tb-btn danger';
+    removeBtn.textContent  = '✕';
+    removeBtn.style.cssText = 'padding:3px 8px; font-size:11px;';
+    removeBtn.style.display = cfg.face_image ? '' : 'none';
+    removeBtn.title = 'Remove face image';
+
+    const fileInput = document.createElement('input');
+    fileInput.type   = 'file';
+    fileInput.accept = 'image/jpeg,image/png,image/webp,image/gif,image/svg+xml';
+    fileInput.style.display = 'none';
+
+    uploadBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files[0];
+      if (!file) return;
+      uploadBtn.textContent  = 'Uploading…';
+      uploadBtn.disabled     = true;
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        const res  = await authFetch('/api/assets', { method: 'POST', body: fd });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        cfg.face_image      = data.url;
+        imgLbl.textContent  = data.name;
+        removeBtn.style.display = '';
+        this._emit();
+      } catch (err) {
+        alert(`Upload failed: ${err.message}`);
+      } finally {
+        uploadBtn.textContent = 'Upload';
+        uploadBtn.disabled    = false;
+        fileInput.value       = '';
+      }
+    });
+
+    removeBtn.addEventListener('click', () => {
+      cfg.face_image          = undefined;
+      imgLbl.textContent      = 'None';
+      removeBtn.style.display = 'none';
+      this._emit();
+    });
+
+    imgRow.append(imgLbl, uploadBtn, removeBtn, fileInput);
+    faceSec.appendChild(imgRow);
+
+    // ── Tick marks ───────────────────────────────────────────────
+    const tickSec = this._section('Tick Marks');
+    tickSec.appendChild(this._row('Style',
+      this._selectInput(
+        [['lines','Lines'],['dots','Dots'],['major_only','Major only'],['none','None']],
+        cfg.tick_style ?? 'lines',
+        v => { cfg.tick_style = v; }),
+      'Lines: classic inward-pointing marks. Dots: circular pips. Major only: skip the minor subdivisions. None: hide all ticks.'));
+    tickSec.appendChild(this._colorOrAutoRow('Color',
+      cfg.tick_color ?? null,
+      'Custom tick colour. "Auto" uses the white default that matches each gauge theme.',
+      '#e0e0e0',
+      v => { cfg.tick_color = v || undefined; }));
+
+    // ── Labels ───────────────────────────────────────────────────
+    const lblSec = this._section('Numbers');
+    lblSec.appendChild(this._row('Style',
+      this._selectInput(
+        [['standard','All'],['ends_only','Min & max only'],['none','None']],
+        cfg.label_style ?? 'standard',
+        v => { cfg.label_style = v; }),
+      'Which numeric labels to show around the dial. "All" prints every major interval. "Min & max only" keeps it clean with just the two end values.'));
+    lblSec.appendChild(this._colorOrAutoRow('Color',
+      cfg.label_color ?? null,
+      'Custom colour for the numeric labels. "Auto" uses the theme default.',
+      '#e0e0e0',
+      v => { cfg.label_color = v || undefined; }));
+
+    // ── Needle ───────────────────────────────────────────────────
+    const needleSec = this._section('Needle');
+    needleSec.appendChild(this._row('Style',
+      this._selectInput(
+        [['classic','Classic (line)'],['thin','Thin (fine line)'],['arrow','Arrow'],['blade','Blade (tapered)']],
+        cfg.needle_style ?? 'classic',
+        v => { cfg.needle_style = v; }),
+      'Classic: standard line with a rounded end. Thin: hairline variant. Arrow: line with an arrowhead at the tip. Blade: teardrop shape, wide at the hub and tapered to a point.'));
+    needleSec.appendChild(this._colorOrAutoRow('Color',
+      cfg.needle_color ?? null,
+      'Custom needle colour. "Auto" uses the theme default (white for OEM/Minimal, red for Retro).',
+      '#f0f0f0',
+      v => { cfg.needle_color = v || undefined; }));
+
+    // Wrap all sub-sections and return
+    const wrapper = document.createDocumentFragment();
+    wrapper.append(sec, faceSec, tickSec, lblSec, needleSec);
+    return wrapper;
   }
 
   _sectionNumericOptions(def) {

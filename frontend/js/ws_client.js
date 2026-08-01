@@ -9,14 +9,16 @@
  * The heartbeat message keeps the connection alive even when no signals change.
  */
 
-const STALE_AFTER_MS = 5000;  // ms without an update → stale
-const STALE_CHECK_HZ = 1;
+const STALE_AFTER_MS    = 5000;  // ms without an update → stale
+const STALE_CHECK_HZ    = 1;
+const RECONNECT_BASE_MS = 2000;
+const RECONNECT_MAX_MS  = 30000;
 
 export class WSClient {
   constructor(url) {
     this.url            = url;
     this._ws            = null;
-    this._reconnectMs   = 2000;
+    this._reconnectMs   = RECONNECT_BASE_MS;
     this._lastHeartbeat = 0;         // Date.now() of last heartbeat/data
     this._signalTs      = {};        // signal → Date.now() when last received
     this._staleSet      = new Set();
@@ -33,6 +35,7 @@ export class WSClient {
     this._ws = new WebSocket(this.url);
 
     this._ws.addEventListener('open', () => {
+      this._reconnectMs   = RECONNECT_BASE_MS; // reset backoff on successful connect
       this._lastHeartbeat = Date.now();
       this.onStatusChange(true);
     });
@@ -65,7 +68,9 @@ export class WSClient {
 
     this._ws.addEventListener('close', () => {
       this.onStatusChange(false);
-      setTimeout(() => this.connect(), this._reconnectMs);
+      const delay = this._reconnectMs;
+      this._reconnectMs = Math.min(RECONNECT_MAX_MS, this._reconnectMs * 1.5);
+      setTimeout(() => this.connect(), delay);
     });
 
     this._ws.addEventListener('error', () => {

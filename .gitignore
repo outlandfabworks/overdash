@@ -11,6 +11,9 @@ data/auth_token.txt
 data/odometer.json
 data/*.tmp
 
+# User-uploaded gauge face images
+data/assets/
+
 # Logs
 *.log
 

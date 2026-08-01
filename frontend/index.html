@@ -151,7 +151,7 @@
 
     setInterval(() => {
       document.getElementById('clock').textContent =
-        new Date().toLocaleTimeString('en-US', { hour12: false });
+        new Date().toLocaleTimeString(undefined, { hour12: false });
     }, 1000);
 
     // First-launch hint — shows once until dismissed, never again

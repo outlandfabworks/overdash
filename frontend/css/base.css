@@ -98,8 +98,8 @@ body.edit-mode #dash-root.has-bg-image > div {
 }
 
 /* ── Source health dots ─────────────────────────────────────── */
-#source-health { display: flex; gap: 4px; align-items: center; }
-.src-dot { font-size: 10px; line-height: 1; cursor: default; }
+#source-health { display: flex; gap: 5px; align-items: center; }
+.src-dot { font-size: 15px; line-height: 1; cursor: default; }
 .src-ok  { color: #00e676; }
 .src-err { color: #ef5350; animation: pulse-offline 1s ease-in-out infinite; }
 
