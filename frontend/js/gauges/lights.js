@@ -19,12 +19,20 @@
 import { BaseGauge }   from './base.js';
 import { LIGHT_ICONS } from './light_icons.js';
 
+// Indicators that mean "something is actually wrong with the vehicle" get a
+// distinct, more urgent treatment (bigger, thicker border, pulsing glow) so
+// they can't visually blend in with routine status lights like turn signals
+// or high beam. This is deliberately conservative — false negatives here
+// (a real fault rendered as routine) matter more than false positives.
+const CRITICAL_IDS = new Set(['mil', 'oil', 'coolant', 'battery', 'abs', 'boost_warn']);
+
 export class LightsGauge extends BaseGauge {
   constructor(canvas, config) {
     super(canvas, config);
     this._isMultiSignal = true;
     this._snapshot = {};
     this._clickHandlerAttached = false;
+    this._pulseRAF = null;
   }
 
   /** Called by LayoutManager to know which signals to subscribe to. */
@@ -72,35 +80,55 @@ export class LightsGauge extends BaseGauge {
     const lh      = (H - pad * 2 - gap * (rows - 1)) / rows;
     const r       = Math.min(lw, lh) * 0.15;
 
+    // Pulse phase for critical lights — 0..1..0 triangle wave, ~1.1s period.
+    // Only ever runs while at least one critical light is actually active,
+    // so idle gauges don't burn cycles on an animation nobody sees.
+    const pulseT = (performance.now() % 1100) / 1100;
+    const pulse  = pulseT < 0.5 ? pulseT * 2 : (1 - pulseT) * 2; // 0..1..0
+
+    let anyCriticalActive = false;
+
     lights.forEach((light, i) => {
-      const active = this._isActive(light);
+      const active   = this._isActive(light);
+      const critical = active && CRITICAL_IDS.has(light.id);
+      if (critical) anyCriticalActive = true;
+
       const col = i % cols;
       const row = Math.floor(i / cols);
       const x   = pad + col * (lw + gap);
       const y   = pad + row * (lh + gap);
       const color = light.color ?? '#ffa726';
 
+      // Critical + active cells get a bit of breathing room to read bigger
+      const growth = critical ? 0.06 : 0;
+      const cx0 = x - lw * growth / 2, cy0 = y - lh * growth / 2;
+      const cw  = lw * (1 + growth),   ch  = lh * (1 + growth);
+
       // Background
       ctx.beginPath();
-      ctx.roundRect(x, y, lw, lh, r);
-      ctx.fillStyle = active
-        ? color + '22'
-        : 'rgba(255,255,255,0.04)';
-      ctx.fill();
+      ctx.roundRect(cx0, cy0, cw, ch, r);
+      if (active) {
+        ctx.fillStyle = color;
+        this._withAlpha(critical ? 0.133 + 0.15 * pulse : 0.133, () => ctx.fill());
+      } else {
+        ctx.fillStyle = 'rgba(255,255,255,0.04)';
+        ctx.fill();
+      }
 
-      // Border
+      // Border — critical lights get a visibly thicker, pulsing border so
+      // they can't be mistaken for a routine status light at a glance.
       ctx.strokeStyle = active ? color : 'rgba(255,255,255,0.1)';
-      ctx.lineWidth   = active ? 1.5 : 1;
+      ctx.lineWidth   = critical ? 2 + 1.5 * pulse : (active ? 1.5 : 1);
       ctx.stroke();
 
       // Glow when active
       if (active) {
         ctx.shadowColor  = color;
-        ctx.shadowBlur   = 8;
+        ctx.shadowBlur   = critical ? 10 + 8 * pulse : 8;
         ctx.beginPath();
-        ctx.roundRect(x, y, lw, lh, r);
+        ctx.roundRect(cx0, cy0, cw, ch, r);
         ctx.strokeStyle = color;
-        ctx.lineWidth   = 1.5;
+        ctx.lineWidth   = critical ? 2 + 1.5 * pulse : 1.5;
         ctx.stroke();
         ctx.shadowBlur = 0;
       }
@@ -108,19 +136,34 @@ export class LightsGauge extends BaseGauge {
       // Icon or fallback text label
       const iconColor = active ? color : 'rgba(255,255,255,0.2)';
       const iconFn    = LIGHT_ICONS[light.id];
+      const iconSize  = Math.min(cw, ch) * (critical ? 0.8 : 0.72);
       if (iconFn) {
-        if (active) { ctx.shadowColor = color; ctx.shadowBlur = 6; }
-        iconFn(ctx, x + lw / 2, y + lh / 2, Math.min(lw, lh) * 0.72, iconColor);
+        if (active) { ctx.shadowColor = color; ctx.shadowBlur = critical ? 9 : 6; }
+        iconFn(ctx, cx0 + cw / 2, cy0 + ch / 2, iconSize, iconColor);
         ctx.shadowBlur = 0;
       } else {
-        const fontSize = Math.min(lh * 0.44, lw * 0.52, 16);
+        const fontSize = Math.min(ch * 0.44, cw * 0.52, critical ? 18 : 16);
         ctx.font         = `700 ${fontSize}px var(--font-mono)`;
         ctx.textAlign    = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillStyle    = iconColor;
-        ctx.fillText(light.label ?? light.id, x + lw / 2, y + lh / 2);
+        ctx.fillText(light.label ?? light.id, cx0 + cw / 2, cy0 + ch / 2);
       }
     });
+
+    // Keep animating only while something critical is actually lit.
+    if (anyCriticalActive) {
+      if (this._pulseRAF === null) {
+        const loop = () => {
+          this._pulseRAF = requestAnimationFrame(loop);
+          this._render();
+        };
+        this._pulseRAF = requestAnimationFrame(loop);
+      }
+    } else if (this._pulseRAF !== null) {
+      cancelAnimationFrame(this._pulseRAF);
+      this._pulseRAF = null;
+    }
 
     // Attach click handler once (to open DTC panel)
     if (!this._clickHandlerAttached) {

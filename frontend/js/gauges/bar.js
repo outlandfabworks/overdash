@@ -74,17 +74,17 @@ export class BarGauge extends BaseGauge {
         if (vert) {
           const y0 = by + bh * (1 - p1);
           const h0 = bh * (p1 - p0);
-          ctx.fillStyle = z.color + '28';
+          ctx.fillStyle = z.color;
           ctx.beginPath();
           ctx.roundRect(bx, y0, bw, h0, 2);
-          ctx.fill();
+          this._withAlpha(0.157, () => ctx.fill());
         } else {
           const x0 = bx + bw * p0;
           const w0 = bw * (p1 - p0);
-          ctx.fillStyle = z.color + '28';
+          ctx.fillStyle = z.color;
           ctx.beginPath();
           ctx.roundRect(x0, by, w0, bh, 2);
-          ctx.fill();
+          this._withAlpha(0.157, () => ctx.fill());
         }
       }
     }

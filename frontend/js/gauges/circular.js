@@ -262,7 +262,8 @@ export class CircularGauge extends BaseGauge {
       const a0 = (startDeg + ((z.min - min) / (max - min)) * sweepDeg) * DEG;
       const a1 = (startDeg + ((z.max - min) / (max - min)) * sweepDeg) * DEG;
       ctx.beginPath(); ctx.arc(cx, cy, zoneR, a0, a1);
-      ctx.strokeStyle = z.color + 'cc'; ctx.lineWidth = zoneW; ctx.stroke();
+      ctx.strokeStyle = z.color; ctx.lineWidth = zoneW;
+      this._withAlpha(0.8, () => ctx.stroke());
     }
 
     // Tick marks
@@ -338,7 +339,8 @@ export class CircularGauge extends BaseGauge {
       const a0 = (startDeg + ((z.min - min) / (max - min)) * sweepDeg) * DEG;
       const a1 = (startDeg + ((z.max - min) / (max - min)) * sweepDeg) * DEG;
       ctx.beginPath(); ctx.arc(cx, cy, trackR, a0, a1);
-      ctx.strokeStyle = z.color + '44'; ctx.lineWidth = trackW; ctx.lineCap = 'butt'; ctx.stroke();
+      ctx.strokeStyle = z.color; ctx.lineWidth = trackW; ctx.lineCap = 'butt';
+      this._withAlpha(0.267, () => ctx.stroke());
     }
 
     // Fill arc (value)
@@ -364,7 +366,7 @@ export class CircularGauge extends BaseGauge {
     const lblR = tickOutR - majLen - faceR * 0.085;
     this._paintLabels(ctx, p, lblR,
       `500 ${faceR * 0.10}px var(--font-mono)`,
-      labelColor ?? 'rgba(255,255,255,0.40)', labelStyle);
+      labelColor ?? 'rgba(255,255,255,0.62)', labelStyle);
 
     // Needle
     const nc   = needleColor ?? (hasValue ? zoneColor : 'rgba(255,255,255,0.18)');
@@ -387,7 +389,7 @@ export class CircularGauge extends BaseGauge {
     ctx.fillStyle = zoneColor;
     ctx.fillText(displayStr, cx, cy + faceR * 0.36);
     ctx.font      = `500 ${faceR * 0.11}px var(--font-mono)`;
-    ctx.fillStyle = 'rgba(255,255,255,0.38)';
+    ctx.fillStyle = 'rgba(255,255,255,0.58)';
     ctx.fillText(label, cx, cy + faceR * 0.54);
   }
 
@@ -418,7 +420,8 @@ export class CircularGauge extends BaseGauge {
       const a0 = (startDeg + ((z.min - min) / (max - min)) * sweepDeg) * DEG;
       const a1 = (startDeg + ((z.max - min) / (max - min)) * sweepDeg) * DEG;
       ctx.beginPath(); ctx.arc(cx, cy, zoneR, a0, a1);
-      ctx.strokeStyle = z.color + 'dd'; ctx.lineWidth = zoneW; ctx.lineCap = 'butt'; ctx.stroke();
+      ctx.strokeStyle = z.color; ctx.lineWidth = zoneW; ctx.lineCap = 'butt';
+      this._withAlpha(0.867, () => ctx.stroke());
     }
 
     // Ticks

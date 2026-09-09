@@ -80,7 +80,7 @@ export class NumericGauge extends BaseGauge {
       ctx.textAlign    = 'center';
       ctx.textBaseline = 'top';
       ctx.font         = `500 ${labelSize}px ${ff}`;
-      ctx.fillStyle    = 'rgba(255,255,255,0.38)';
+      ctx.fillStyle    = 'rgba(255,255,255,0.60)';
       ctx.fillText(headerText, W / 2, pad + accentH + labelSize * 0.3);
     }
 
@@ -100,7 +100,7 @@ export class NumericGauge extends BaseGauge {
       ctx.textAlign    = 'right';
       ctx.textBaseline = 'bottom';
       ctx.font         = `500 ${unitSize}px ${ff}`;
-      ctx.fillStyle    = 'rgba(255,255,255,0.30)';
+      ctx.fillStyle    = 'rgba(255,255,255,0.55)';
       ctx.fillText(unit, W - pad - 5, H - pad - 4);
     }
   }
