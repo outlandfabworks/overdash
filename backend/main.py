@@ -73,7 +73,8 @@ async def _run(config_path: str) -> None:
     srv_cfg    = cfg.get("server", {})
     auth_token = _load_or_create_token(project_root)
     ws         = WebSocketServer(bus, srv_cfg, auth_token=auth_token)
-    odometer   = OdometerProcessor(bus, project_root)
+    odometer   = OdometerProcessor(bus, project_root,
+                                   speed_signal=cfg.get("speed_signal", "vehicle_speed"))
 
     http_host = srv_cfg.get("host", "0.0.0.0")
     http_port = srv_cfg.get("http_port", 8080)

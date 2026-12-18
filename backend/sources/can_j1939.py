@@ -46,9 +46,9 @@ def _pgn_from_can_id(can_id: int) -> int:
     data_page = (can_id >> 24) & 0x01
     if pdu_format >= 0xF0:
         # PDU2 — peer-to-peer addressed, PGN includes PS field
-        return (data_page << 17) | (pdu_format << 8) | pdu_specific
+        return (data_page << 16) | (pdu_format << 8) | pdu_specific
     else:
-        return (data_page << 17) | (pdu_format << 8)
+        return (data_page << 16) | (pdu_format << 8)
 
 
 class J1939Source(BaseSource):

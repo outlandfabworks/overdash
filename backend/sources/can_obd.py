@@ -130,8 +130,12 @@ class CANOBDSource(BaseSource):
             data = await self._recv_response(bus, pid)
             if data and len(data) >= min_bytes:
                 self.bus.publish(name, round(parse(data), 2), unit)
+                self.note_read_ok()
+            else:
+                self.note_read_failed()
         except Exception as exc:
             log.debug("CAN OBD PID %02X error: %s", pid, exc)
+            self.note_read_failed()
 
     async def _poll_dtc_status(self, bus) -> None:
         """Mode 01 PID 01 — MIL and stored DTC count."""

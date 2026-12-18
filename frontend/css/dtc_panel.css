@@ -55,8 +55,16 @@
   color: #666;
   font-size: 20px;
   cursor: pointer;
-  padding: 0 4px;
+  padding: 0;
   line-height: 1;
+  /* ~28px of font+padding was under typical car-UI touch target guidance
+     (~44px); min-width/height pads the hit area without changing how big
+     the "×" glyph itself looks. */
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .dtc-close:hover { color: #fff; }
 

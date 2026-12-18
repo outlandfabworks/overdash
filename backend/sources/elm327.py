@@ -151,15 +151,19 @@ class ELM327Source(BaseSource):
         raw = await self._cmd(f"01{pid:02X}")
         raw = re.sub(r"[^0-9A-Fa-f]", "", raw)   # strip spaces/noise
         if not raw or len(raw) < (min_bytes + 2) * 2:
-            return  # no data / not supported
+            self.note_read_failed()  # no data / not supported
+            return
         try:
             data_bytes = bytes.fromhex(raw[4:])    # skip mode+pid echo bytes
             if len(data_bytes) < min_bytes:
+                self.note_read_failed()
                 return
             value = parse(data_bytes)
             self.bus.publish(name, round(value, 2), unit)
+            self.note_read_ok()
         except Exception as exc:
             log.debug("PID %02X parse error: %s", pid, exc)
+            self.note_read_failed()
 
     async def _check_dtcs(self) -> None:
         """Mode 01 PID 01 — MIL status and DTC count."""
@@ -184,25 +188,30 @@ class ELM327Source(BaseSource):
             return
 
         await self._connect()
-        await self._init_adapter()
+        try:
+            await self._init_adapter()
 
-        interval      = 1.0 / _POLL_HZ
-        dtc_countdown = _DTC_INTERVAL * _POLL_HZ
+            interval      = 1.0 / _POLL_HZ
+            dtc_countdown = _DTC_INTERVAL * _POLL_HZ
 
-        while self._running:
-            for pid in self._pids:
-                if not self._running:
-                    break
-                await self._read_pid(pid)
+            while self._running:
+                for pid in self._pids:
+                    if not self._running:
+                        break
+                    await self._read_pid(pid)
 
-            dtc_countdown -= 1
-            if dtc_countdown <= 0:
-                await self._check_dtcs()
-                dtc_countdown = _DTC_INTERVAL * _POLL_HZ
+                dtc_countdown -= 1
+                if dtc_countdown <= 0:
+                    await self._check_dtcs()
+                    dtc_countdown = _DTC_INTERVAL * _POLL_HZ
 
-            await asyncio.sleep(interval)
-
-        await self._disconnect()
+                await asyncio.sleep(interval)
+        finally:
+            # Always close the connection before returning/re-raising, so a
+            # mid-loop error (dropped WiFi socket, USB hiccup) doesn't leak a
+            # socket/fd on every retry — base.py's run() reconnects from
+            # scratch every time it catches an exception here.
+            await self._disconnect()
 
     async def _simulate_loop(self) -> None:
         import math, time

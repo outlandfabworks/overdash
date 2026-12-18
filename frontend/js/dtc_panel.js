@@ -220,12 +220,25 @@ export class DTCPanel {
       codeEl.className = `dtc-code ${category}`;
       codeEl.textContent = code;
 
+      // Built with textContent, not innerHTML — desc/source ultimately come
+      // from the vehicle's OBD/CAN bus, which a malicious device plugged
+      // into the OBD port could spoof. Interpolating that into innerHTML
+      // would let a crafted DTC description run script in this page, which
+      // also holds the write-auth token (see backend/server/http_api.py).
       const infoEl = document.createElement('div');
       infoEl.className = 'dtc-info';
-      infoEl.innerHTML = `
-        <div class="dtc-desc">${desc}</div>
-        ${source ? `<div class="dtc-source">${source}</div>` : ''}
-      `;
+
+      const descEl = document.createElement('div');
+      descEl.className = 'dtc-desc';
+      descEl.textContent = desc;
+      infoEl.appendChild(descEl);
+
+      if (source) {
+        const sourceEl = document.createElement('div');
+        sourceEl.className = 'dtc-source';
+        sourceEl.textContent = source;
+        infoEl.appendChild(sourceEl);
+      }
 
       const badge = document.createElement('div');
       badge.className = `dtc-type-badge ${type}`;

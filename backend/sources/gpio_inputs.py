@@ -51,8 +51,18 @@ def load_gpio_config() -> list[dict]:
 
 
 def save_gpio_config(inputs: list[dict]) -> None:
-    """Write inputs list to gpio_inputs.json."""
-    _CONFIG_FILE.write_text(json.dumps({"inputs": inputs}, indent=2))
+    """Write inputs list to gpio_inputs.json.
+
+    Atomic write (temp file + rename): the Pi's power is ignition-switched
+    with no guaranteed graceful shutdown, so a plain write_text() could leave
+    a truncated file on power loss — load_gpio_config() would then silently
+    fall back to the default pin map, which may not match this vehicle's
+    actual wiring.
+    """
+    _CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _CONFIG_FILE.with_suffix(_CONFIG_FILE.suffix + ".tmp")
+    tmp.write_text(json.dumps({"inputs": inputs}, indent=2))
+    tmp.replace(_CONFIG_FILE)
 
 
 class GPIOInputSource(BaseSource):

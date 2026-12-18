@@ -114,17 +114,25 @@ class GPSNMEASource(BaseSource):
             return
 
         import serial_asyncio
-        reader, _ = await serial_asyncio.open_serial_connection(
+        reader, writer = await serial_asyncio.open_serial_connection(
             url=self._port, baudrate=self._baud)
 
-        log.info("GPS reading from %s @ %d baud", self._port, self._baud)
-        while self._running:
+        try:
+            log.info("GPS reading from %s @ %d baud", self._port, self._baud)
+            while self._running:
+                try:
+                    line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                    self._parse_sentence(line.decode(errors="replace"))
+                except asyncio.TimeoutError:
+                    log.warning("GPS: no data for 5 s — check wiring")
+                    self.bus.publish("gps_fix", 0, "")
+        finally:
+            # Release the serial port on the way out (error or shutdown) so a
+            # retry after a dropped connection doesn't leak the file handle.
             try:
-                line = await asyncio.wait_for(reader.readline(), timeout=5.0)
-                self._parse_sentence(line.decode(errors="replace"))
-            except asyncio.TimeoutError:
-                log.warning("GPS: no data for 5 s — check wiring")
-                self.bus.publish("gps_fix", 0, "")
+                writer.close()
+            except Exception:
+                pass
 
     async def _simulate_loop(self) -> None:
         import math, time

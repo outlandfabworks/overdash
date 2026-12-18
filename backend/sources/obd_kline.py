@@ -137,7 +137,8 @@ class OBDKlineSource(BaseSource):
             return None
         expected_cs = _checksum(resp + data[:-1])
         if data[-1] != expected_cs:
-            self.log.debug("K-line checksum mismatch mode=%02X pid=%s", mode, pid)
+            self.log.debug("K-line checksum mismatch mode=%02X pid=%s — discarding reading", mode, pid)
+            return None
         return data[:data_len]
 
     def _poll_live_pids(self, ser: serial.Serial) -> None:
@@ -146,8 +147,12 @@ class OBDKlineSource(BaseSource):
                 raw = self._send_request(ser, 0x01, pid)
                 if raw and len(raw) >= 2:
                     self.bus.publish(name, parse_fn(raw[2:]), unit)
+                    self.note_read_ok()
+                else:
+                    self.note_read_failed()
             except Exception as exc:
                 self.log.debug("PID %02X error: %s", pid, exc)
+                self.note_read_failed()
 
     def _poll_dtc_data(self, ser: serial.Serial) -> None:
         """Read MIL status (Mode 01 PID 01), stored DTCs (Mode 03), and pending DTCs (Mode 07)."""

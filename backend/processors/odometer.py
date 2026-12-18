@@ -1,7 +1,10 @@
 """
-Odometer processor — integrates vehicle_speed into cumulative distance.
+Odometer processor — integrates a speed signal into cumulative distance.
 
-vehicle_speed is expected in km/h (native J1939 / OBD-II PID 0x0D unit).
+Reads from the "vehicle_speed" bus signal by default (native J1939 / OBD-II
+PID 0x0D unit, km/h). Set speed_signal in the vehicle YAML to integrate a
+different signal instead — e.g. speed_signal: gps_speed_kmh to run the
+odometer off GPS ground speed when there's no CAN/OBD speed source at all.
 
 Publishes signals:
   odometer  — lifetime total (km, persisted across reboots)
@@ -24,12 +27,13 @@ _SAVE_EVERY_KM  = 0.1         # write to disk every 100 m
 
 
 class OdometerProcessor:
-    def __init__(self, bus, project_root: Path):
-        self._bus       = bus
-        self._data_file = project_root / "data" / "odometer.json"
-        self._odo_km    = 0.0
-        self._trip_km   = 0.0
-        self._saved_km  = 0.0
+    def __init__(self, bus, project_root: Path, speed_signal: str = "vehicle_speed"):
+        self._bus          = bus
+        self._data_file    = project_root / "data" / "odometer.json"
+        self._speed_signal = speed_signal
+        self._odo_km       = 0.0
+        self._trip_km      = 0.0
+        self._saved_km     = 0.0
         self._load()
 
     # ── Persistence ───────────────────────────────────────────────────────────
@@ -87,13 +91,13 @@ class OdometerProcessor:
 
     async def run(self):
         dt = 1.0 / _SAMPLE_HZ
-        log.info("Odometer started at %d Hz", _SAMPLE_HZ)
+        log.info("Odometer started at %d Hz, integrating '%s'", _SAMPLE_HZ, self._speed_signal)
         self._publish()   # seed the DataBus with persisted values immediately
 
         while True:
             await asyncio.sleep(dt)
 
-            entry = self._bus.snapshot().get("vehicle_speed")
+            entry = self._bus.snapshot().get(self._speed_signal)
             if entry is None:
                 continue
 

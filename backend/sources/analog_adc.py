@@ -181,8 +181,10 @@ class AnalogADCSource(BaseSource):
                         value = _scale(raw, raw_max, self._vref,
                                        v_min, v_max, val_min, val_max)
                         self.bus.publish(signal, round(value, dec), unit)
+                        self.note_read_ok()
                     except Exception as exc:
                         log.debug("ADC channel %d error: %s", ch, exc)
+                        self.note_read_failed()
 
                 await asyncio.sleep(interval)
         finally:

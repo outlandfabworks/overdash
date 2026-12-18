@@ -52,6 +52,7 @@ Modes:
 """
 import asyncio
 import logging
+import threading
 import time
 
 from backend.data_bus import DataBus
@@ -66,15 +67,21 @@ class _PulseCounter:
         self._pin   = gpio_pin
         self._gpio  = gpio_module
         self._count = 0
+        # add_event_detect fires callbacks on RPi.GPIO's own background
+        # thread, concurrently with read_and_reset() on the asyncio thread —
+        # a lock keeps the increment and the read-reset from tearing.
+        self._lock  = threading.Lock()
         gpio_module.setup(gpio_pin, gpio_module.IN, pull_up_down=gpio_module.PUD_UP)
         gpio_module.add_event_detect(gpio_pin, gpio_module.RISING,
                                      callback=self._on_pulse)
 
     def _on_pulse(self, _channel):
-        self._count += 1
+        with self._lock:
+            self._count += 1
 
     def read_and_reset(self) -> int:
-        count, self._count = self._count, 0
+        with self._lock:
+            count, self._count = self._count, 0
         return count
 
     def cleanup(self):

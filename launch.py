@@ -73,7 +73,8 @@ def _start_backend(config_path: str) -> None:
     srv_cfg     = cfg.get("server", {})
     auth_token  = _load_or_create_token(project_root)
     ws          = WebSocketServer(bus, srv_cfg, auth_token=auth_token)
-    odometer    = OdometerProcessor(bus, project_root)
+    odometer    = OdometerProcessor(bus, project_root,
+                                    speed_signal=cfg.get("speed_signal", "vehicle_speed"))
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)

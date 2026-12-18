@@ -50,6 +50,43 @@ This installs a systemd service that:
 - Restarts it within 5 seconds if it crashes
 - Logs to the system journal (`sudo journalctl -u overdash -f`)
 
+## Network Security
+
+The HTTP API and WebSocket both listen on `0.0.0.0` by default — meaning the
+dashboard, and its write API (layout changes, simulation mode, odometer),
+are reachable from *any* device on the same WiFi network or hotspot the Pi
+is connected to, not just the touchscreen itself.
+
+Write access is gated by a bearer token, but that token is only handed to
+requests coming from the Pi's own loopback interface (127.0.0.1) — the
+kiosk touchscreen gets it automatically with no login step, same as always.
+A different device on the same network can still *view* read-only data
+(current signals, the active layout) but cannot silently obtain write
+access just by loading the page.
+
+Even so:
+- **Use a dedicated/isolated network** for the Pi rather than joining your
+  home or a public WiFi network, if practical — a hidden hotspot the Pi
+  itself hosts, or a network with no other untrusted devices on it.
+- Anyone with physical access to the touchscreen already has full control
+  by design (that's the intended local-device trust model) — this is about
+  limiting exposure to devices that *aren't* the dashboard itself.
+
+## Power Loss & SD Card Corruption
+
+The Pi is powered from the vehicle's ignition-switched 12V, which means
+there is normally **no graceful OS shutdown** — power can cut at any
+moment when the key turns off. Config writes (layout saves, GPIO input
+config, uploaded gauge face images, the odometer) all use an atomic
+write-then-rename pattern specifically so a power cut mid-write can't
+leave a half-written, corrupted file behind. Two things still worth doing:
+
+- Use a good-quality, A2-rated SD card (or boot from a USB SSD if your Pi
+  model supports it) — cheap cards are more prone to corruption/wear under
+  frequent power-cycling in general, independent of the write-safety above.
+- Consider a small UPS/supercap hat if you want an actual graceful shutdown
+  sequence rather than a hard cut — not required, but reduces wear further.
+
 ## CAN Bus Setup (Raspberry Pi)
 
 ```bash

@@ -353,6 +353,27 @@ export class SettingsPanel {
     setTimeout(() => { el.textContent = ''; }, 3000);
   }
 
+  // Keep in sync with editor/editor.js's MOVING_THRESHOLD_KMH — both are the
+  // same interlock concept (don't let a driving-distraction-risk action
+  // start while the vehicle's confirmed moving), just gating different UI.
+  static _MOVING_THRESHOLD_KMH = 3;
+
+  /** True only on positive confirmation of movement — mirrors the editor's
+   * _isMoving(): an unknown speed (no source configured) never blocks. */
+  async _isMoving() {
+    try {
+      const res  = await fetch(`${this._api}/api/signals`);
+      const sigs = await res.json();
+      const raw  = sigs['vehicle_speed'] ?? sigs['gps_speed_kmh'];
+      const speed = (raw && typeof raw === 'object') ? raw.value : raw;
+      return typeof speed === 'number' && speed > SettingsPanel._MOVING_THRESHOLD_KMH;
+    } catch {
+      // Can't reach the backend to check — fail open rather than trap the
+      // user in a settings panel with no way to confirm the vehicle's state.
+      return false;
+    }
+  }
+
   // ── Live update from WebSocket ────────────────────────────────────────────
 
   // ── Simulation ────────────────────────────────────────────────────────────
@@ -424,11 +445,24 @@ export class SettingsPanel {
     `;
     toggle.appendChild(knob);
     toggle.addEventListener('click', async () => {
-      if (!anyOn && !confirm(
-        'Enable simulation mode?\n\nAll hardware sources will generate fake data. ' +
-        'A watermark will appear on the dashboard.\n\n' +
-        'Do not use simulation mode while driving.'
-      )) return;
+      if (!anyOn) {
+        // Turning simulation ON is the dangerous direction (real telemetry
+        // gets replaced with fake data) — turning it OFF is always allowed,
+        // that's the safe direction. A confirm() dialog alone is advisory;
+        // it doesn't stop anyone from clicking through it while driving. So
+        // in addition to the dialog, actually check current speed and
+        // refuse outright if the vehicle is confirmed moving — mirrors the
+        // same interlock the editor uses for entering edit mode.
+        if (await this._isMoving()) {
+          this._flash(simFeedback, 'Stop the vehicle before enabling simulation mode', '#ef5350');
+          return;
+        }
+        if (!confirm(
+          'Enable simulation mode?\n\nAll hardware sources will generate fake data. ' +
+          'A watermark will appear on the dashboard.\n\n' +
+          'Do not use simulation mode while driving.'
+        )) return;
+      }
       toggle.disabled = true;
       await authFetch(`${this._api}/api/simulate`, {
         method: 'POST',
@@ -441,6 +475,10 @@ export class SettingsPanel {
     row.appendChild(lbl);
     row.appendChild(toggle);
     this._simControls.appendChild(row);
+
+    const simFeedback = document.createElement('div');
+    simFeedback.className = 'settings-feedback';
+    this._simControls.appendChild(simFeedback);
 
     const srcList = document.createElement('div');
     srcList.style.cssText = 'margin-top:8px;font-size:11px;color:rgba(255,255,255,0.3);';
