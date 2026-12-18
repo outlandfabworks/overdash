@@ -13,8 +13,16 @@ Bearer token in the Authorization header:
     Authorization: Bearer <token>
 
 The token is generated once on startup and stored in data/auth_token.txt.
-It is injected into the served index.html so the browser-based frontend
-receives it automatically without any manual login step.
+It is injected into the served index.html — but only for requests coming
+from the Pi itself (loopback). The kiosk touchscreen talks to the backend
+over 127.0.0.1, so it gets the real token automatically with no login step,
+exactly as before. Any other device on the same network (the server binds
+0.0.0.0, so the dashboard is reachable from the whole LAN/hotspot) gets an
+empty token instead — it can still view read-only data (signals, layout),
+but can no longer silently obtain write access just by loading the page.
+Without this, anyone on the same WiFi could read the token out of the page
+source and reconfigure the dashboard, flip on fake sensor data, or change
+the odometer without ever touching the physical touchscreen.
 
 Routes
 ------
@@ -27,6 +35,15 @@ Routes
   POST /api/set_odometer        → set odometer value        (auth required)
   GET  /api/gpio_inputs         → GPIO input config         (open)
   PUT  /api/gpio_inputs         → save GPIO input config    (auth required)
+  GET  /api/widgets             → list custom widget files  (open)
+  PUT  /api/widgets/:name       → save a custom widget .js  (auth required)
+  DELETE /api/widgets/:name     → delete a custom widget    (auth required)
+  GET  /user-widgets/:name.js   → a custom widget file      (open)
+
+Custom widgets are JavaScript files that run inside the dashboard page, with
+the same access as the page itself (including the write token on the kiosk).
+Only the Pi's own touchscreen holds that token, so only someone at the Pi can
+add one. Treat them like installing software: only add code you trust.
 """
 import json
 import logging
@@ -43,10 +60,38 @@ _SAFE_NAME    = re.compile(r'^[\w\-]{1,64}$')
 _SAFE_ASSET   = re.compile(r'^[\w\-. ]{1,128}$')
 _TOKEN_MARKER = b'__PIDASH_TOKEN__'   # placeholder replaced in index.html at serve time
 
-_ALLOWED_IMAGE_TYPES = {
-    'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/svg+xml',
-}
 _ASSET_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
+_WIDGET_MAX_BYTES = 200 * 1024       # custom widget source files are small
+
+# Magic-byte signatures, checked against the actual uploaded bytes rather
+# than trusting the client-declared Content-Type (which is trivially
+# spoofable — a malicious upload could claim to be a PNG while actually
+# being anything). SVG is deliberately not supported: it's a text/XML format
+# that can embed <script>, and this app has no safe way to sanitize it
+# server-side, so allowing it would be a stored-XSS vector on a page that
+# also holds the write-auth token.
+_IMAGE_SIGNATURES = {
+    'image/png':  (b'\x89PNG\r\n\x1a\n',),
+    'image/jpeg': (b'\xff\xd8\xff',),
+    'image/gif':  (b'GIF87a', b'GIF89a'),
+    'image/webp': (b'RIFF',),  # also needs 'WEBP' at offset 8, checked below
+}
+_EXT_FOR_TYPE = {
+    'image/jpeg': '.jpg', 'image/png': '.png',
+    'image/webp': '.webp', 'image/gif': '.gif',
+}
+
+
+def _sniff_image_type(data: bytes) -> str | None:
+    """Identify the real image type from file content, or None if it isn't
+    one of the types we accept."""
+    for mime, sigs in _IMAGE_SIGNATURES.items():
+        for sig in sigs:
+            if data.startswith(sig):
+                if mime == 'image/webp' and data[8:12] != b'WEBP':
+                    continue
+                return mime
+    return None
 
 
 # ── Token management ──────────────────────────────────────────────────────────
@@ -79,6 +124,27 @@ def _require_auth(request: web.Request) -> None:
         raise web.HTTPUnauthorized(reason="Invalid or missing auth token")
 
 
+# ── Crash-safe writes ────────────────────────────────────────────────────────
+# The Pi's power is ignition-switched — there's no guaranteed graceful
+# shutdown. A plain write_text()/write_bytes() can leave a truncated, corrupt
+# file if power cuts mid-write; on the next boot that corrupt file gets read
+# right back. Write to a temp file and rename instead — rename is atomic on
+# POSIX filesystems, so a reader only ever sees the old complete file or the
+# new complete file, never a partial one. Mirrors the pattern already used in
+# backend/processors/odometer.py.
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+
+
 # ── App factory ───────────────────────────────────────────────────────────────
 
 def create_app(bus, project_root: Path, odometer=None, gpio_source=None,
@@ -100,6 +166,7 @@ def create_app(bus, project_root: Path, odometer=None, gpio_source=None,
     app.router.add_get("/api/gpio_inputs",    _get_gpio_inputs)
     app.router.add_get("/api/simulate",       _get_simulate)
     app.router.add_get("/api/assets",         _get_assets)
+    app.router.add_get("/api/widgets",        _get_widgets)
 
     # Auth-required (writes)
     app.router.add_put   ("/api/layout/{name}",    _put_layout)
@@ -110,11 +177,18 @@ def create_app(bus, project_root: Path, odometer=None, gpio_source=None,
     app.router.add_post  ("/api/simulate",          _post_simulate)
     app.router.add_post  ("/api/assets",            _post_assets)
     app.router.add_delete("/api/assets/{name}",     _delete_asset)
+    app.router.add_put   ("/api/widgets/{name}",    _put_widget)
+    app.router.add_delete("/api/widgets/{name}",    _delete_widget)
 
     # Serve uploaded gauge face images (must come before the root static handler)
     assets_dir = project_root / "data" / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
     app.router.add_static("/assets", assets_dir, show_index=False)
+
+    # Custom widget source files (configs/widgets/*.js)
+    widgets_dir = project_root / "configs" / "widgets"
+    widgets_dir.mkdir(parents=True, exist_ok=True)
+    app.router.add_static("/user-widgets", widgets_dir, show_index=False)
 
     # Serve index.html with token injected, then static files
     frontend = project_root / "frontend"
@@ -126,11 +200,21 @@ def create_app(bus, project_root: Path, odometer=None, gpio_source=None,
 
 # ── Index with token injection ────────────────────────────────────────────────
 
+_LOOPBACK = {"127.0.0.1", "::1"}
+
+
 async def _serve_index(request: web.Request, frontend: Path) -> web.Response:
-    """Serve index.html with the auth token injected so the frontend can use it."""
-    html   = (frontend / "index.html").read_bytes()
-    token  = request.app["auth_token"].encode()
-    html   = html.replace(_TOKEN_MARKER, token)
+    """Serve index.html with the auth token injected — only for the Pi's own
+    kiosk browser (loopback). A remote device on the same network gets an
+    empty token, so it can view read-only data but can't obtain write access
+    just by loading the page. See module docstring."""
+    html = (frontend / "index.html").read_bytes()
+    if request.remote in _LOOPBACK:
+        token = request.app["auth_token"].encode()
+    else:
+        token = b""
+        log.info("Served dashboard to non-local client %s without write token", request.remote)
+    html = html.replace(_TOKEN_MARKER, token)
     return web.Response(body=html, content_type="text/html")
 
 
@@ -189,7 +273,7 @@ async def _put_layout(request: web.Request) -> web.Response:
     except Exception:
         raise web.HTTPBadRequest(reason="Invalid JSON")
     path = request.app["root"] / "configs" / "layouts" / f"{name}.json"
-    path.write_text(json.dumps(data, indent=2))
+    _atomic_write_text(path, json.dumps(data, indent=2))
     log.info("Layout saved: %s", path)
     return web.Response(text="ok")
 
@@ -305,21 +389,6 @@ async def _post_assets(request: web.Request) -> web.Response:
     if field is None or field.name != "file":
         raise web.HTTPBadRequest(reason="Expected multipart field 'file'")
 
-    content_type = field.headers.get("Content-Type", "application/octet-stream")
-    if content_type not in _ALLOWED_IMAGE_TYPES:
-        raise web.HTTPBadRequest(reason=f"Unsupported type: {content_type}")
-
-    # Build a safe filename: short UUID prefix + sanitised original name
-    ext  = {
-        "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
-        "image/gif": ".gif",  "image/svg+xml": ".svg",
-    }.get(content_type, ".bin")
-    orig = re.sub(r"[^\w\-.]", "_", field.filename or "image")[:48]
-    if not orig.lower().endswith(ext):
-        orig = orig + ext
-    name = f"{uuid.uuid4().hex[:8]}_{orig}"
-    path = assets_dir / name
-
     data = bytearray()
     while True:
         chunk = await field.read_chunk(8192)
@@ -330,8 +399,24 @@ async def _post_assets(request: web.Request) -> web.Response:
             raise web.HTTPRequestEntityTooLarge(
                 max_size=_ASSET_MAX_BYTES, actual_size=len(data))
 
-    path.write_bytes(data)
-    log.info("Asset uploaded: %s (%d bytes)", name, len(data))
+    # Trust the actual file bytes, not the client-declared Content-Type —
+    # that header is just a string the uploader sends and can claim anything.
+    real_type = _sniff_image_type(bytes(data))
+    if real_type is None:
+        raise web.HTTPBadRequest(
+            reason="File isn't a recognized image (PNG/JPEG/GIF/WEBP). "
+                   "SVG uploads aren't accepted.")
+
+    # Build a safe filename: short UUID prefix + sanitised original name
+    ext  = _EXT_FOR_TYPE[real_type]
+    orig = re.sub(r"[^\w\-.]", "_", field.filename or "image")[:48]
+    if not orig.lower().endswith(ext):
+        orig = orig + ext
+    name = f"{uuid.uuid4().hex[:8]}_{orig}"
+    path = assets_dir / name
+
+    _atomic_write_bytes(path, bytes(data))
+    log.info("Asset uploaded: %s (%d bytes, sniffed type %s)", name, len(data), real_type)
     return web.json_response({"url": f"/assets/{name}", "name": name})
 
 
@@ -345,6 +430,52 @@ async def _delete_asset(request: web.Request) -> web.Response:
         raise web.HTTPNotFound()
     path.unlink()
     log.info("Asset deleted: %s", name)
+    return web.json_response({"status": "ok"})
+
+
+async def _get_widgets(request: web.Request) -> web.Response:
+    widgets_dir = request.app["root"] / "configs" / "widgets"
+    if not widgets_dir.exists():
+        return web.json_response([])
+    files = sorted(f for f in widgets_dir.glob("*.js") if f.is_file())
+    return web.json_response([
+        {"name": f.stem, "url": f"/user-widgets/{f.name}",
+         "size": f.stat().st_size, "mtime": int(f.stat().st_mtime)}
+        for f in files
+    ])
+
+
+async def _put_widget(request: web.Request) -> web.Response:
+    _require_auth(request)
+    name = request.match_info["name"]
+    if not _SAFE_NAME.match(name):
+        raise web.HTTPBadRequest(reason="Invalid widget name")
+    body = await request.read()
+    if len(body) > _WIDGET_MAX_BYTES:
+        raise web.HTTPRequestEntityTooLarge(max_size=_WIDGET_MAX_BYTES, actual_size=len(body))
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise web.HTTPBadRequest(reason="Widget file must be UTF-8 text")
+    if not text.strip():
+        raise web.HTTPBadRequest(reason="Widget file is empty")
+    widgets_dir = request.app["root"] / "configs" / "widgets"
+    widgets_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(widgets_dir / f"{name}.js", text)
+    log.info("Custom widget saved: %s (%d bytes)", name, len(body))
+    return web.json_response({"name": name, "url": f"/user-widgets/{name}.js"})
+
+
+async def _delete_widget(request: web.Request) -> web.Response:
+    _require_auth(request)
+    name = request.match_info["name"]
+    if not _SAFE_NAME.match(name):
+        raise web.HTTPBadRequest(reason="Invalid widget name")
+    path = request.app["root"] / "configs" / "widgets" / f"{name}.js"
+    if not path.is_file():
+        raise web.HTTPNotFound()
+    path.unlink()
+    log.info("Custom widget deleted: %s", name)
     return web.json_response({"status": "ok"})
 
 

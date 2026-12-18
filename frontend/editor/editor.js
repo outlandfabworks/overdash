@@ -6,7 +6,18 @@
 import { DragGrid }       from './drag_grid.js';
 import { PropertiesPanel } from './properties.js';
 import { GaugePalette }    from './palette.js';
+import { Theme }           from '../js/theme.js';
 import { authFetch }       from '../js/auth.js';
+import { getPages, stampPages, newPageId, onPage, ALL_PAGES } from '../js/pages.js';
+import { PAGE_PRESETS }    from '../js/page_presets.js';
+import { SignalHistory }   from './signal_picker.js';
+import { runSetupCheck }   from './setup_check.js';
+import { registerUserModule, loadedUserWidgets, forgetUserWidget } from '../js/user_widgets.js';
+import { GaugeRegistry }   from '../js/gauge_registry.js';
+
+// Above this, edit mode won't open — dragging/resizing/deleting gauges on a
+// touchscreen is not something to do while actually driving.
+const MOVING_THRESHOLD_KMH = 3;
 
 export class Editor {
   /**
@@ -28,7 +39,7 @@ export class Editor {
       (id)  => this._onGaugeDelete(id),
     );
 
-    this._palette = new GaugePalette((def) => this._onGaugeAdd(def));
+    this._palette = new GaugePalette((def) => this._onGaugeAdd(def), () => this._manager.page);
     this._palette.setLayout(layout);
 
     this._dragGrid = new DragGrid(
@@ -38,8 +49,15 @@ export class Editor {
       (id) => this._onGaugeSelect(id),
       (id) => this._onGaugeDelete(id),
       (id) => this._onGaugeDuplicate(id),
+      () => this._manager.page,
     );
+    this._props.pageInfo = () => ({ pages: getPages(this._layout), current: this._manager.page });
+    this._history = new SignalHistory((n) => this._manager.getSignalValue(n));
+    this._props.signalHistory = this._history;
+    try { this._locked = localStorage.getItem('overdash_editor_locked') === '1'; } catch { this._locked = false; }
+    this._dirty = false;
 
+    this._dragGrid.onInfo = (def, col, row, cs, rs) => this._updateCaption({ def, col, row, cs, rs });
     this._toggleBtn = this._buildToggleButton();
     document.body.appendChild(this._toggleBtn);
   }
@@ -48,7 +66,22 @@ export class Editor {
     this._active ? this.deactivate() : this.activate();
   }
 
+  /** True if we have positive confirmation the vehicle is moving. An
+   * unknown speed (signal never received — no speed source configured,
+   * first boot, a static/bench install with no vehicle at all) does NOT
+   * block: the interlock is meant to catch a confirmed-unsafe state, not
+   * make the editor unusable on setups with no speed signal at all. */
+  _isMoving() {
+    const speed = this._manager.getSignalValue('vehicle_speed')
+               ?? this._manager.getSignalValue('gps_speed_kmh');
+    return typeof speed === 'number' && speed > MOVING_THRESHOLD_KMH;
+  }
+
   activate() {
+    if (this._isMoving()) {
+      this._toast('Stop the vehicle to edit the layout', false);
+      return;
+    }
     this._active = true;
     this._toggleBtn.style.opacity     = '1';
     clearTimeout(this._dimTimer);
@@ -66,10 +99,26 @@ export class Editor {
     this._toolbar = this._buildToolbar();
     document.body.appendChild(this._toolbar);
     document.body.classList.add('edit-mode');
+    if (this._layout.pages?.length) stampPages(this._layout);
 
+    // Workspace furniture: rulers, caption, status bar
+    const mk = (id) => { const el = document.createElement('div'); el.id = id; document.body.appendChild(el); return el; };
+    this._rulerX    = mk('edit-ruler-x');
+    this._rulerY    = mk('edit-ruler-y');
+    this._caption   = mk('edit-caption');
+    this._statusBar = mk('edit-status');
+    this._resizeHandler = () => this._fitWorkspace();
+    window.addEventListener('resize', this._resizeHandler);
+
+    this._dirty = false;
+    this._props.hide();                  // empty-state inspector
     this._palette.show();
+    this._fitWorkspace();
+    this._renderPageBar();
     this._dragGrid.attach(this._manager.getWrappers());
+    this._history.start();
     this._fetchSignals();
+    this._updateStatus();
   }
 
   undo() {
@@ -119,13 +168,22 @@ export class Editor {
 
     this._toolbar?.remove();
     this._toolbar = null;
+    this._pageBar = null;
+    for (const id of ['edit-page-menu', 'edit-popover', 'edit-ruler-x', 'edit-ruler-y', 'edit-caption', 'edit-status']) {
+      document.getElementById(id)?.remove();
+    }
+    this._rulerX = this._rulerY = this._caption = this._statusBar = null;
+    window.removeEventListener('resize', this._resizeHandler);
+    this._history.stop();
+    document.body.classList.remove('edit-locked');
+    this._restoreRootBox();
     document.body.classList.remove('edit-mode');
     if (this._keyHandler) { document.removeEventListener('keydown', this._keyHandler); this._keyHandler = null; }
-    this._undoBtn = null; this._redoBtn = null; this._saveBtn = null;
+    this._undoBtn = null; this._redoBtn = null; this._saveBtn = null; this._lockBtn = null;
 
     clearTimeout(this._gaugeRebuildTimer);
     this._palette.hide();
-    this._props.hide();
+    this._props.close();
     this._dragGrid.detach();
     this._selected = null;
   }
@@ -170,173 +228,143 @@ export class Editor {
     return btn;
   }
 
+  // ── Top bar ──────────────────────────────────────────────────────────────
+
+  _icon(path) {
+    return `<svg viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
+  }
+
   _buildToolbar() {
     const bar = document.createElement('div');
     bar.id = 'edit-toolbar';
 
-    const label = (text) => {
-      const el = document.createElement('label');
-      el.textContent = text;
-      return el;
+    const iconBtn = (title, path, onClick) => {
+      const b = document.createElement('button');
+      b.className = 'tb-btn icon';
+      b.title = title;
+      b.setAttribute('aria-label', title);
+      b.innerHTML = this._icon(path);
+      b.addEventListener('click', onClick);
+      return b;
     };
 
-    // Theme
-    bar.appendChild(label('Theme'));
-    const themeSelect = document.createElement('select');
-    [['dark','Dark'],['light','Light']].forEach(([v, l]) => {
-      const opt = document.createElement('option');
-      opt.value = v; opt.textContent = l;
-      opt.selected = this._layout.meta?.theme === v;
-      themeSelect.appendChild(opt);
-    });
-    themeSelect.addEventListener('change', () => {
-      if (!this._layout.meta) this._layout.meta = {};
-      this._layout.meta.theme = themeSelect.value;
-      document.getElementById('theme-stylesheet').href =
-        `css/themes/${themeSelect.value}.css`;
-    });
-    bar.appendChild(themeSelect);
+    // Left: brand, undo, redo, lock
+    const left = document.createElement('div');
+    left.className = 'tb-group tb-left';
+    const brand = document.createElement('div');
+    brand.className = 'tb-brand';
+    brand.innerHTML = '<span>OVERDASH</span>';
+    this._undoBtn = iconBtn('Undo (Ctrl+Z)', '<path d="M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/>', () => this.undo());
+    this._redoBtn = iconBtn('Redo (Ctrl+Y)', '<path d="M15 14l5-5-5-5M20 9H10a6 6 0 0 0 0 12h3"/>', () => this.redo());
+    this._undoBtn.disabled = this._redoBtn.disabled = true;
+    this._lockBtn = iconBtn('', '', () => this._setLocked(!this._locked));
+    left.append(brand, this._undoBtn, this._redoBtn, this._lockBtn);
 
-    // Background color
-    bar.appendChild(label('BG'));
-    const bgPicker = document.createElement('input');
-    bgPicker.type  = 'color';
-    bgPicker.value = this._currentBgColor();
-    bgPicker.addEventListener('input', () => {
-      document.documentElement.style.setProperty('--bg', bgPicker.value);
-      if (!this._layout.meta) this._layout.meta = {};
-      this._layout.meta.bg_color = bgPicker.value;
-    });
-    bar.appendChild(bgPicker);
+    // Centre: page tabs
+    this._pageBar = document.createElement('div');
+    this._pageBar.id = 'edit-pages';
 
-    // Background image + dim control
-    bar.appendChild(label('IMG'));
-    const bgImgBtn = document.createElement('button');
-    bgImgBtn.className   = 'tb-btn';
-    bgImgBtn.textContent = this._layout.meta?.bg_image ? 'Change IMG' : '+ BG IMG';
-    const bgImgInput = document.createElement('input');
-    bgImgInput.type    = 'file';
-    bgImgInput.accept  = 'image/*';
-    bgImgInput.style.display = 'none';
+    // Right: layout settings, more, save, done
+    const right = document.createElement('div');
+    right.className = 'tb-group tb-right';
 
-    const dimLbl    = label('Dim');
-    const dimSlider = document.createElement('input');
-    dimSlider.type  = 'range';
-    dimSlider.min   = 0; dimSlider.max = 80; dimSlider.step = 5;
-    dimSlider.value = Math.round((this._layout.meta?.bg_dim ?? 0.3) * 100);
-    dimSlider.style.cssText = 'width:55px; accent-color:#00e676; cursor:pointer; vertical-align:middle;';
-    dimSlider.addEventListener('input', () => {
-      const v = dimSlider.value / 100;
-      if (!this._layout.meta) this._layout.meta = {};
-      this._layout.meta.bg_dim = v;
-      document.getElementById('dash-root').style.setProperty('--bg-dim', v);
-    });
-    const setDimVisible = (on) => {
-      dimLbl.style.display    = on ? '' : 'none';
-      dimSlider.style.display = on ? '' : 'none';
-    };
-    setDimVisible(!!this._layout.meta?.bg_image);
+    const layoutBtn = document.createElement('button');
+    layoutBtn.className = 'tb-btn';
+    layoutBtn.textContent = 'Layout';
+    layoutBtn.title = 'Theme, background and grid size';
+    layoutBtn.addEventListener('click', () => this._openPopover(layoutBtn, this._buildLayoutForm(), 'Layout'));
 
-    let bgClearBtn = null;
-    const makeBgClearBtn = () => {
-      bgClearBtn = document.createElement('button');
-      bgClearBtn.className   = 'tb-btn danger';
-      bgClearBtn.textContent = '✕ IMG';
-      bgClearBtn.addEventListener('click', () => {
-        delete this._layout.meta.bg_image;
-        this._applyBgImage(null);
-        bgClearBtn.remove();
-        bgClearBtn = null;
-        bgImgBtn.textContent = '+ BG IMG';
-        setDimVisible(false);
-      });
-    };
+    const moreBtn = document.createElement('button');
+    moreBtn.className = 'tb-btn';
+    moreBtn.textContent = 'More';
+    moreBtn.addEventListener('click', () => this._openMoreMenu(moreBtn));
 
-    bgImgInput.addEventListener('change', async () => {
-      const file = bgImgInput.files[0];
-      if (!file) return;
-      bgImgBtn.textContent = 'Uploading…';
-      bgImgBtn.disabled    = true;
-      try {
-        const fd = new FormData();
-        fd.append('file', file);
-        const res  = await authFetch(`${this._apiBase}/api/assets`, { method: 'POST', body: fd });
-        if (!res.ok) throw new Error(await res.text());
-        const data = await res.json();
-        if (!this._layout.meta) this._layout.meta = {};
-        this._layout.meta.bg_image = data.url;
-        this._applyBgImage(data.url);
-        bgImgBtn.textContent = 'Change IMG';
-        setDimVisible(true);
-        if (!bgClearBtn) { makeBgClearBtn(); bar.insertBefore(bgClearBtn, bgImgBtn); }
-      } catch (err) {
-        this._toast(`✗ Upload failed: ${err.message}`, false);
-        bgImgBtn.textContent = this._layout.meta?.bg_image ? 'Change IMG' : '+ BG IMG';
-      } finally {
-        bgImgBtn.disabled = false;
-        bgImgInput.value  = '';
-      }
-    });
-    bgImgBtn.addEventListener('click', () => bgImgInput.click());
-    if (this._layout.meta?.bg_image) {
-      makeBgClearBtn();
-      bar.appendChild(bgClearBtn);
-    }
-    bar.appendChild(bgImgBtn);
-    bar.appendChild(bgImgInput);
-    bar.appendChild(dimLbl);
-    bar.appendChild(dimSlider);
+    const saveBtn = document.createElement('button');
+    saveBtn.className = 'tb-btn primary';
+    saveBtn.textContent = 'Save';
+    saveBtn.addEventListener('click', () => this._save(saveBtn));
+    this._saveBtn = saveBtn;
 
-    // Grid columns / rows — stepper buttons for fat-finger friendliness
-    bar.appendChild(this._sep());
-    bar.appendChild(label('Cols'));
-    bar.appendChild(this._stepper(
-      this._layout.grid.columns, 1, 24,
-      v => { this._layout.grid.columns = v; this._onLayoutUpdate(this._layout); }
-    ));
-    bar.appendChild(label('Rows'));
-    bar.appendChild(this._stepper(
-      this._layout.grid.rows, 1, 16,
-      v => { this._layout.grid.rows = v; this._onLayoutUpdate(this._layout); }
-    ));
+    const doneBtn = document.createElement('button');
+    doneBtn.className = 'tb-btn';
+    doneBtn.textContent = 'Done';
+    doneBtn.addEventListener('click', () => this.deactivate());
 
-    // Undo / Redo
-    bar.appendChild(this._sep());
-
-    const undoBtn = document.createElement('button');
-    undoBtn.className   = 'tb-btn';
-    undoBtn.textContent = '↩ Undo';
-    undoBtn.title       = 'Undo last change (Ctrl+Z)';
-    undoBtn.disabled    = true;
-    undoBtn.addEventListener('click', () => this.undo());
-    this._undoBtn = undoBtn;
-    bar.appendChild(undoBtn);
-
-    const redoBtn = document.createElement('button');
-    redoBtn.className   = 'tb-btn';
-    redoBtn.textContent = '↪ Redo';
-    redoBtn.title       = 'Redo (Ctrl+Y)';
-    redoBtn.disabled    = true;
-    redoBtn.addEventListener('click', () => this.redo());
-    this._redoBtn = redoBtn;
-    bar.appendChild(redoBtn);
+    right.append(layoutBtn, moreBtn, saveBtn, doneBtn);
+    bar.append(left, this._pageBar, right);
 
     // Keyboard shortcuts
     this._keyHandler = (e) => {
       if (!this._active) return;
+      if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
       if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) { e.preventDefault(); this.undo(); }
       if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || (e.key === 'z' && e.shiftKey))) { e.preventDefault(); this.redo(); }
     };
     document.addEventListener('keydown', this._keyHandler);
 
-    // Reset / Save / Done
-    bar.appendChild(this._sep());
+    this._paintLock();
+    return bar;
+  }
 
-    const resetBtn = document.createElement('button');
-    resetBtn.className = 'tb-btn danger';
-    resetBtn.textContent = 'Reset';
-    resetBtn.title = 'Discard all changes and restore layout to when you opened the editor';
-    resetBtn.addEventListener('click', async () => {
+  _openPopover(anchor, content, title) {
+    document.getElementById('edit-popover')?.remove();
+    const pop = document.createElement('div');
+    pop.id = 'edit-popover';
+    pop.className = 'ed-pop';
+    if (title) {
+      const t = document.createElement('div');
+      t.className = 'ed-pop-title';
+      t.textContent = title;
+      pop.appendChild(t);
+    }
+    pop.appendChild(content);
+    document.body.appendChild(pop);
+    const r = anchor.getBoundingClientRect();
+    pop.style.top = `${r.bottom + 6}px`;
+    pop.style.left = `${Math.max(8, Math.min(window.innerWidth - pop.offsetWidth - 8, r.right - pop.offsetWidth))}px`;
+    const close = (e) => {
+      if (!pop.contains(e.target) && !anchor.contains(e.target)) {
+        pop.remove();
+        document.removeEventListener('pointerdown', close);
+      }
+    };
+    setTimeout(() => document.addEventListener('pointerdown', close), 0);
+    return pop;
+  }
+
+  _openMoreMenu(anchor) {
+    const box = document.createElement('div');
+    const item = (label, hint, onPick, danger) => {
+      const b = document.createElement('button');
+      b.className = 'ed-item' + (danger ? ' danger' : '');
+      b.innerHTML = '<span></span><small></small>';
+      b.firstChild.textContent = label;
+      b.lastChild.textContent = hint ?? '';
+      b.addEventListener('click', () => { document.getElementById('edit-popover')?.remove(); onPick(); });
+      box.appendChild(b);
+    };
+    const importInput = document.createElement('input');
+    importInput.type = 'file';
+    importInput.accept = '.json,application/json';
+    importInput.style.display = 'none';
+    importInput.addEventListener('change', () => this._importLayout(importInput));
+    document.body.appendChild(importInput);
+    importInput.addEventListener('change', () => importInput.remove());
+
+    item('Save as…', 'Save a copy under a new name', () => this._saveAs(anchor));
+    item('Layouts', 'Browse layouts saved on this device', () => this._showLayoutPicker(anchor));
+    const widgetInput = document.createElement('input');
+    widgetInput.type = 'file';
+    widgetInput.accept = '.js,text/javascript,application/javascript';
+    widgetInput.style.display = 'none';
+    widgetInput.addEventListener('change', () => { this._importWidget(widgetInput); widgetInput.remove(); });
+    document.body.appendChild(widgetInput);
+
+    item('Add custom widget', 'Import a widget from a .js file', () => widgetInput.click());
+    item('Custom widgets', 'See or remove the widgets you added', () => this._showWidgetList(anchor));
+    item('Export', 'Download this layout as a JSON file', () => this._exportLayout());
+    item('Import', 'Load a layout from a JSON file', () => importInput.click());
+    item('Reset', 'Discard changes since the editor opened', async () => {
       if (!await this._confirm('Reset layout to the state it was in when you opened the editor?')) return;
       const restored = JSON.parse(this._snapshot);
       Object.keys(this._layout).forEach(k => delete this._layout[k]);
@@ -344,66 +372,371 @@ export class Editor {
       this._props.hide();
       this._selected = null;
       this._onLayoutUpdate(this._layout);
+    }, true);
+    this._openPopover(anchor, box);
+  }
+
+  /** Theme, background and grid size, as labelled rows. */
+  _buildLayoutForm() {
+    const form = document.createElement('div');
+    form.className = 'ed-form';
+    const field = (text, control) => {
+      const row = document.createElement('div');
+      row.className = 'ed-field';
+      const l = document.createElement('label');
+      l.textContent = text;
+      row.append(l, control);
+      form.appendChild(row);
+      return row;
+    };
+    const meta = () => (this._layout.meta ??= {});
+
+    // Theme ('dark' is an alias of Instrument kept for older layouts)
+    const themeSelect = document.createElement('select');
+    const curTheme = this._layout.meta?.theme === 'dark' ? 'instrument' : this._layout.meta?.theme;
+    for (const [v, l] of [['instrument', 'Instrument'], ['motorsport', 'Motorsport'], ['analog', 'Analog'], ['light', 'Day']]) {
+      const opt = document.createElement('option');
+      opt.value = v; opt.textContent = l; opt.selected = curTheme === v;
+      themeSelect.appendChild(opt);
+    }
+    themeSelect.addEventListener('change', () => {
+      meta().theme = themeSelect.value;
+      const link = document.getElementById('theme-stylesheet');
+      // Gauges read theme colors at draw time, so redraw once the new sheet is in.
+      link.addEventListener('load', () => {
+        Theme.refresh();
+        this._manager.rebuild(this._layout);
+        this._fitWorkspace();
+        this._dragGrid.detach();
+        this._dragGrid.attach(this._manager.getWrappers());
+      }, { once: true });
+      link.href = `css/themes/${themeSelect.value}.css`;
+      this._markUnsaved();
     });
-    bar.appendChild(resetBtn);
+    field('Theme', themeSelect);
 
-    // ── Export / Import / Load ──────────────────────────────────────────────
-    bar.appendChild(this._sep());
+    // Background color
+    const bgPicker = document.createElement('input');
+    bgPicker.type = 'color';
+    bgPicker.value = this._currentBgColor();
+    bgPicker.addEventListener('input', () => {
+      document.documentElement.style.setProperty('--bg', bgPicker.value);
+      meta().bg_color = bgPicker.value;
+      this._markUnsaved();
+    });
+    field('Cluster color', bgPicker);
 
-    // Export — download current layout as a JSON file
-    const exportBtn = document.createElement('button');
-    exportBtn.className   = 'tb-btn';
-    exportBtn.textContent = '↓ Export';
-    exportBtn.title       = 'Download current layout as a JSON file';
-    exportBtn.addEventListener('click', () => this._exportLayout());
-    bar.appendChild(exportBtn);
+    // Background image and dim
+    const imgBox = document.createElement('div');
+    imgBox.style.cssText = 'display:flex;gap:6px;';
+    const imgBtn = document.createElement('button');
+    imgBtn.className = 'tb-btn';
+    const clearBtn = document.createElement('button');
+    clearBtn.className = 'tb-btn danger';
+    clearBtn.textContent = 'Clear';
+    const file = document.createElement('input');
+    file.type = 'file'; file.accept = 'image/*'; file.style.display = 'none';
+    imgBox.append(clearBtn, imgBtn, file);
+    field('Cluster image', imgBox);
 
-    // Import — load a layout from a local JSON file
-    const importBtn   = document.createElement('button');
-    importBtn.className   = 'tb-btn';
-    importBtn.textContent = '↑ Import';
-    importBtn.title       = 'Load a layout from a JSON file on your device';
-    const importInput = document.createElement('input');
-    importInput.type   = 'file';
-    importInput.accept = '.json,application/json';
-    importInput.style.display = 'none';
-    importInput.addEventListener('change', () => this._importLayout(importInput));
-    importBtn.addEventListener('click', () => importInput.click());
-    bar.appendChild(importBtn);
-    bar.appendChild(importInput);
+    const dim = document.createElement('input');
+    dim.type = 'range'; dim.min = 0; dim.max = 80; dim.step = 5;
+    dim.value = Math.round((this._layout.meta?.bg_dim ?? 0.3) * 100);
+    dim.addEventListener('input', () => {
+      meta().bg_dim = dim.value / 100;
+      document.getElementById('dash-root').style.setProperty('--bg-dim', dim.value / 100);
+    });
+    const dimRow = field('Cluster dim', dim);
 
-    // Load from server — pick from saved layouts
-    const loadBtn = document.createElement('button');
-    loadBtn.className   = 'tb-btn';
-    loadBtn.textContent = '⊞ Layouts';
-    loadBtn.title       = 'Browse and load layouts saved on the Pi';
-    loadBtn.addEventListener('click', () => this._showLayoutPicker(loadBtn));
-    bar.appendChild(loadBtn);
+    const syncImg = () => {
+      const has = !!this._layout.meta?.bg_image;
+      imgBtn.textContent = has ? 'Change' : 'Add image';
+      clearBtn.style.display = has ? '' : 'none';
+      dimRow.style.display = has ? '' : 'none';
+    };
+    syncImg();
 
-    // ── Save / Done ─────────────────────────────────────────────────────────
-    bar.appendChild(this._sep());
+    clearBtn.addEventListener('click', () => {
+      delete this._layout.meta.bg_image;
+      this._applyBgImage(null);
+      this._markUnsaved();
+      syncImg();
+    });
+    imgBtn.addEventListener('click', () => file.click());
+    file.addEventListener('change', async () => {
+      const f = file.files[0];
+      if (!f) return;
+      imgBtn.textContent = 'Uploading…';
+      imgBtn.disabled = true;
+      try {
+        const fd = new FormData();
+        fd.append('file', f);
+        const res = await authFetch(`${this._apiBase}/api/assets`, { method: 'POST', body: fd });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        meta().bg_image = data.url;
+        this._applyBgImage(data.url);
+        this._markUnsaved();
+      } catch (err) {
+        this._toast(`✗ Upload failed: ${err.message}`, false);
+      } finally {
+        imgBtn.disabled = false;
+        file.value = '';
+        syncImg();
+      }
+    });
 
-    const saveBtn = document.createElement('button');
-    saveBtn.className = 'tb-btn primary';
-    saveBtn.textContent = 'Save';
-    saveBtn.addEventListener('click', () => this._save(saveBtn));
-    this._saveBtn = saveBtn;
-    bar.appendChild(saveBtn);
+    // Grid size
+    field('Columns', this._stepper(this._layout.grid.columns, 1, 24,
+      v => { this._layout.grid.columns = v; this._onLayoutUpdate(this._layout); }));
+    field('Rows', this._stepper(this._layout.grid.rows, 1, 16,
+      v => { this._layout.grid.rows = v; this._onLayoutUpdate(this._layout); }));
+    return form;
+  }
 
-    const saveAsBtn = document.createElement('button');
-    saveAsBtn.className   = 'tb-btn';
-    saveAsBtn.textContent = 'Save as…';
-    saveAsBtn.title       = 'Save a copy under a new name';
-    saveAsBtn.addEventListener('click', () => this._saveAs(saveAsBtn));
-    bar.appendChild(saveAsBtn);
+  // ── Custom widgets ───────────────────────────────────────────────────────
 
-    const doneBtn = document.createElement('button');
-    doneBtn.className = 'tb-btn';
-    doneBtn.textContent = 'Done';
-    doneBtn.addEventListener('click', () => this.deactivate());
-    bar.appendChild(doneBtn);
+  async _importWidget(input) {
+    const file = input.files[0];
+    if (!file) return;
+    const name = file.name.replace(/\.js$/i, '').replace(/[^\w\-]/g, '_').slice(0, 64);
+    if (!name) { this._toast('✗ That file name is not usable', false); return; }
+    if (file.size > 200 * 1024) { this._toast('✗ Widget files must be under 200 KB', false); return; }
+    const text = await file.text();
 
-    return bar;
+    if (!await this._confirm(
+      `"${file.name}" is code that will run inside this dashboard. Only add it if you trust where it came from. Add it?`)) return;
+
+    const base = this._apiBase;
+    const put = (body) => authFetch(`${base}/api/widgets/${name}`, {
+      method: 'PUT', headers: { 'Content-Type': 'text/javascript' }, body,
+    });
+
+    // Keep the old file so a bad replacement can be rolled back.
+    let previous = null;
+    try {
+      const r = await fetch(`${base}/user-widgets/${name}.js`, { cache: 'no-store' });
+      if (r.ok) previous = await r.text();
+    } catch {}
+
+    try {
+      const res = await put(text);
+      if (!res.ok) throw new Error(res.status === 401 ? 'only the Pi touchscreen can add widgets' : await res.text());
+      const mod = await import(/* webpackIgnore: true */ `${base}/user-widgets/${name}.js?v=${Date.now()}`);
+      const r = registerUserModule(name, mod);
+      if (r.error) throw new Error(r.error);
+      this._palette.refresh();
+      this._toast(`✓ Added "${GaugeRegistry.get(r.type)?.name ?? r.type}" to the parts bin`);
+    } catch (err) {
+      // Roll back
+      try {
+        if (previous !== null) await put(previous);
+        else await authFetch(`${base}/api/widgets/${name}`, { method: 'DELETE' });
+      } catch {}
+      this._toast(`✗ Widget not added: ${err.message}`, false);
+    }
+  }
+
+  _showWidgetList(anchor) {
+    const box = document.createElement('div');
+    const items = loadedUserWidgets();
+    if (!items.length) {
+      const hint = document.createElement('div');
+      hint.className = 'ed-pop-title';
+      hint.style.lineHeight = '1.6';
+      hint.textContent = 'No custom widgets yet. Add one with More, Add custom widget. The guide is docs/CUSTOM_WIDGETS.md.';
+      box.appendChild(hint);
+    }
+    for (const { file, type } of items) {
+      const w = GaugeRegistry.get(type);
+      const inUse = this._layout.gauges.filter(g => g.type === type).length;
+      const b = document.createElement('button');
+      b.className = 'ed-item';
+      b.innerHTML = '<span></span><small></small>';
+      b.firstChild.textContent = `${w?.name ?? type}  ·  Remove`;
+      b.lastChild.textContent = `${file}.js${inUse ? `, used by ${inUse} widget${inUse === 1 ? '' : 's'} here` : ''}`;
+      b.addEventListener('click', async () => {
+        document.getElementById('edit-popover')?.remove();
+        const msg = inUse
+          ? `Remove "${w?.name ?? type}"? ${inUse} widget${inUse === 1 ? '' : 's'} in this layout will stop drawing until you add it again.`
+          : `Remove "${w?.name ?? type}"?`;
+        if (!await this._confirm(msg)) return;
+        try {
+          const res = await authFetch(`${this._apiBase}/api/widgets/${file}`, { method: 'DELETE' });
+          if (!res.ok) throw new Error(await res.text());
+          forgetUserWidget(file);
+          this._palette.refresh();
+          this._onLayoutUpdate(this._layout);
+          this._toast(`✓ Removed "${w?.name ?? type}"`);
+        } catch (err) {
+          this._toast(`✗ Could not remove it: ${err.message}`, false);
+        }
+      });
+      box.appendChild(b);
+    }
+    this._openPopover(anchor, box, 'Custom widgets');
+  }
+
+  // ── Lock ─────────────────────────────────────────────────────────────────
+
+  _setLocked(v) {
+    this._locked = !!v;
+    try { localStorage.setItem('overdash_editor_locked', this._locked ? '1' : '0'); } catch {}
+    this._paintLock();
+    this._updateStatus();
+  }
+
+  _paintLock() {
+    document.body.classList.toggle('edit-locked', this._locked);
+    this._dragGrid.setLocked(this._locked);
+    const b = this._lockBtn;
+    if (!b) return;
+    b.classList.toggle('on', this._locked);
+    b.title = this._locked ? 'Layout locked. Tap to unlock.' : 'Lock the layout so widgets cannot move';
+    b.setAttribute('aria-label', b.title);
+    b.setAttribute('aria-pressed', String(this._locked));
+    b.innerHTML = this._icon(this._locked
+      ? '<rect x="5" y="11" width="14" height="9"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'
+      : '<rect x="5" y="11" width="14" height="9"/><path d="M8 11V8a4 4 0 0 1 7-2.6"/>');
+  }
+
+  // ── Workspace: the dash fitted between the panels, with rulers ───────────
+
+  _insets() {
+    const cs = getComputedStyle(document.body);
+    const px = (n) => parseFloat(cs.getPropertyValue(n)) || 0;
+    return { top: px('--ed-top'), left: px('--ed-left'), right: px('--ed-right'), bottom: px('--ed-bottom') };
+  }
+
+  /** Size and place #dash-root so it keeps the screen's proportions. */
+  _fitWorkspace() {
+    if (!this._active) return;
+    const root = document.getElementById('dash-root');
+    const { top, left, right, bottom } = this._insets();
+    const RULER = 22, CAPTION = 24, PAD = 16;
+    const x0 = left + RULER + PAD, y0 = top + RULER + PAD;
+    const availW = Math.max(120, window.innerWidth - x0 - right - PAD);
+    const availH = Math.max(80, window.innerHeight - y0 - bottom - CAPTION - PAD);
+    const vw = window.innerWidth, vh = window.innerHeight - 40;   // 40 = the dash status bar
+    const scale = Math.min(availW / vw, availH / vh, 1);
+    const w = Math.floor(vw * scale), h = Math.floor(vh * scale);
+    const x = Math.round(x0 + (availW - w) / 2), y = Math.round(y0 + (availH - h) / 2);
+    Object.assign(root.style, {
+      position: 'fixed', left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px`,
+    });
+    this._frame = { x, y, w, h, vw, vh };
+    this._renderRulers();
+    this._updateCaption();
+    this._dragGrid.redrawGrid();
+  }
+
+  _restoreRootBox() {
+    const root = document.getElementById('dash-root');
+    Object.assign(root.style, { position: 'relative', left: '', top: '', width: '100%', height: '100%' });
+  }
+
+  /** Column numbers along the top and row numbers down the left edge. */
+  _renderRulers() {
+    const f = this._frame;
+    if (!f || !this._rulerX) return;
+    const { columns: cols, rows, gap_px: gap = 8 } = this._layout.grid;
+    const cellW = (f.w - (cols + 1) * gap) / cols, cellH = (f.h - (rows + 1) * gap) / rows;
+    const place = (el, x, y, w, h) => Object.assign(el.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` });
+    place(this._rulerX, f.x, f.y - 22, f.w, 22);
+    place(this._rulerY, f.x - 22, f.y, 22, f.h);
+    this._rulerX.replaceChildren();
+    this._rulerY.replaceChildren();
+    for (let c = 0; c < cols; c++) {
+      const t = document.createElement('span');
+      t.className = 'ruler-tick';
+      t.textContent = c;
+      Object.assign(t.style, { left: `${gap + c * (cellW + gap) - gap / 2}px`, width: `${cellW + gap}px` });
+      this._rulerX.appendChild(t);
+    }
+    for (let r = 0; r < rows; r++) {
+      const t = document.createElement('span');
+      t.className = 'ruler-tick';
+      t.textContent = r;
+      Object.assign(t.style, { top: `${gap + r * (cellH + gap) - gap / 2}px`, height: `${cellH + gap}px` });
+      this._rulerY.appendChild(t);
+    }
+    place(this._caption, f.x, f.y + f.h + 6, f.w, 18);
+  }
+
+  /** Caption under the page: which page, and the selected widget's cell. */
+  _updateCaption(info) {
+    if (!this._caption || !this._frame) return;
+    const pages = getPages(this._layout);
+    const cur = this._manager.page;
+    const idx = pages.findIndex(p => p.id === cur);
+    const left = `Page ${String(idx + 1).padStart(2, '0')} · ${pages[idx]?.name ?? ''} · ${this._frame.vw} × ${this._frame.vh}`;
+    let right = '';
+    const def = info?.def ?? this._layout.gauges.find(g => g.id === this._selected);
+    if (def) {
+      const name = def.config?.label || def.signal || def.id;
+      if (info) right = `<b>${name}</b> · X${info.col} Y${info.row} · W${info.cs} H${info.rs}`;
+      else if (def.grid) right = `<b>${name}</b> · X${def.grid.col} Y${def.grid.row} · W${def.grid.colspan || 1} H${def.grid.rowspan || 1}`;
+      else if (def.pos) right = `<b>${name}</b> · X${def.pos.x}% Y${def.pos.y}% · W${def.pos.w}% H${def.pos.h}%`;
+    }
+    this._caption.innerHTML = '<span></span><span></span>';
+    this._caption.firstChild.textContent = left;
+    this._caption.lastChild.innerHTML = right;
+  }
+
+  // ── Status bar and setup check ───────────────────────────────────────────
+
+  _updateStatus() {
+    if (!this._statusBar) return;
+    const { columns, rows } = this._layout.grid;
+    this._issues = runSetupCheck(this._layout, this._cachedSignals ?? []);
+    const errors = this._issues.filter(i => i.level === 'error').length;
+    const warns  = this._issues.length - errors;
+    const label = !this._issues.length ? 'Setup check: all good'
+      : errors ? `${errors} problem${errors === 1 ? '' : 's'}${warns ? `, ${warns} warning${warns === 1 ? '' : 's'}` : ''}`
+      : `${warns} warning${warns === 1 ? '' : 's'}`;
+
+    this._statusBar.replaceChildren();
+    const l = document.createElement('div');
+    l.className = 'status-gap';
+    l.innerHTML = `<span>Grid ${columns} × ${rows}</span><span class="on">Snap on</span><span class="on">Guides on</span>${this._locked ? '<span class="on">Locked</span>' : ''}`;
+
+    const check = document.createElement('button');
+    check.className = 'check-btn' + (errors ? ' error' : warns ? ' warn' : '');
+    check.innerHTML = '<span class="check-dot"></span><span></span>';
+    check.lastChild.textContent = label;
+    check.addEventListener('click', () => this._openCheckList(check));
+
+    const r = document.createElement('span');
+    r.textContent = this._dirty ? 'Unsaved' : 'Saved';
+    if (this._dirty) r.className = 'on';
+    this._statusBar.append(l, check, r);
+  }
+
+  _openCheckList(anchor) {
+    const box = document.createElement('div');
+    box.className = 'check-list';
+    if (!this._issues.length) {
+      box.innerHTML = '<div class="ed-pop-title">Nothing to fix.</div>';
+    }
+    for (const issue of this._issues) {
+      const b = document.createElement('button');
+      b.className = 'ed-item check-item';
+      b.innerHTML = '<span class="sev"></span><span></span>';
+      b.firstChild.textContent = issue.level === 'error' ? 'Problem' : 'Warning';
+      b.firstChild.className = `sev ${issue.level}`;
+      b.lastChild.textContent = issue.text;
+      b.addEventListener('click', () => {
+        document.getElementById('edit-popover')?.remove();
+        if (issue.page !== this._manager.page) this._switchPage(issue.page);
+        this._onGaugeSelect(issue.id);
+      });
+      box.appendChild(b);
+    }
+    const pop = this._openPopover(anchor, box, 'Setup check');
+    // Opened from the bottom bar, so lift it above the button
+    pop.style.top = '';
+    pop.style.bottom = `${window.innerHeight - anchor.getBoundingClientRect().top + 6}px`;
+    pop.style.left = `${Math.max(8, Math.min(window.innerWidth - pop.offsetWidth - 8, anchor.getBoundingClientRect().left - 60))}px`;
   }
 
   _sep() {
@@ -414,15 +747,14 @@ export class Editor {
 
   _stepper(value, min, max, onchange) {
     const wrap = document.createElement('div');
-    wrap.style.cssText = 'display:flex;align-items:center;gap:2px;';
+    wrap.className = 'ed-stepper';
     let current = value;
     const display = document.createElement('span');
-    display.style.cssText = 'min-width:24px;text-align:center;font-family:var(--font-mono);font-size:13px;color:#e0e0e0;';
     display.textContent = current;
-    const btn = (label, delta) => {
+    const btn = (label, delta, aria) => {
       const b = document.createElement('button');
       b.textContent = label;
-      b.style.cssText = 'width:32px;height:32px;background:#1a1a2a;color:#ccc;border:1px solid rgba(255,255,255,0.18);border-radius:5px;cursor:pointer;font-size:16px;touch-action:manipulation;line-height:1;';
+      b.setAttribute('aria-label', aria);
       b.addEventListener('click', () => {
         current = Math.max(min, Math.min(max, current + delta));
         display.textContent = current;
@@ -430,7 +762,7 @@ export class Editor {
       });
       return b;
     };
-    wrap.append(btn('−', -1), display, btn('+', 1));
+    wrap.append(btn('−', -1, 'Decrease'), display, btn('+', 1, 'Increase'));
     return wrap;
   }
 
@@ -465,6 +797,8 @@ export class Editor {
 
   _onLayoutUpdate(layout, silent = false) {
     this._manager.rebuild(layout);
+    this._fitWorkspace();
+    this._renderPageBar();
     if (!silent) {
       this._dragGrid.detach();
       this._dragGrid.attach(this._manager.getWrappers());
@@ -476,10 +810,12 @@ export class Editor {
 
   _markUnsaved() {
     if (!this._saveBtn) return;
+    this._dirty = true;
     if (!this._saveBtn.textContent.startsWith('●')) {
       this._saveBtn.textContent = '● Save';
     }
     this._pushUndo();
+    this._updateStatus();
   }
 
   _onGaugeSelect(id) {
@@ -487,6 +823,7 @@ export class Editor {
     this._dragGrid.updateSelected(id);
     const def = this._layout.gauges.find(g => g.id === id);
     if (!def) return;
+    this._updateCaption();
     // Re-fetch signals if cache is empty, then show panel
     if (!this._cachedSignals?.length) {
       this._fetchSignals().then(() =>
@@ -501,13 +838,23 @@ export class Editor {
     clearTimeout(this._gaugeRebuildTimer);
     this._gaugeRebuildTimer = setTimeout(() => {
       this._manager.rebuild(this._layout);
+      this._fitWorkspace();
       this._dragGrid.detach();
       this._dragGrid.attach(this._manager.getWrappers());
       this._dragGrid.updateSelected(def.id);
     }, 150);
   }
 
-  _onGaugeDelete(id) {
+  async _onGaugeDelete(id) {
+    // Every other destructive action in the editor (reset, import, reload,
+    // delete-saved-layout) goes through _confirm() — this one didn't, even
+    // though it's the single-tap action most likely to get fat-fingered on
+    // a small touchscreen, and undo isn't obvious/discoverable enough to
+    // rely on as the only safety net.
+    const def = this._layout.gauges.find(g => g.id === id);
+    const label = def?.config?.label || def?.type || id;
+    if (!await this._confirm(`Delete "${label}"?`)) return;
+
     this._layout.gauges = this._layout.gauges.filter(g => g.id !== id);
     this._props.hide();
     this._selected = null;
@@ -544,6 +891,8 @@ export class Editor {
       if (!res.ok) throw new Error('bad response');
       const data = await res.json();
       this._cachedSignals = Object.keys(data);
+      this._history.setNames(this._cachedSignals);
+      this._updateStatus();
       // Persist to localStorage so the editor still works when offline
       try { localStorage.setItem(CACHE_KEY, JSON.stringify(this._cachedSignals)); } catch {}
     } catch {
@@ -565,8 +914,8 @@ export class Editor {
     const b = document.createElement('div');
     b.style.cssText = `
       position: fixed; bottom: 48px; left: 50%; transform: translateX(-50%);
-      z-index: 9998; background: #1a1a2e;
-      color: #ffa726; border: 1px solid #ffa72644;
+      z-index: 9998; background: #111316;
+      color: #ffb02e; border: 1px solid #ffb02e44;
       padding: 8px 16px; border-radius: 8px;
       font-family: var(--font-mono); font-size: 12px;
       pointer-events: none;
@@ -593,6 +942,7 @@ export class Editor {
         toastMsg = '✓ Layout saved to server';
         toastOk  = true;
         btn.textContent = 'Save';
+        this._dirty = false; this._updateStatus();
       } else {
         toastMsg = '✗ Save failed — server returned an error';
         toastOk  = false;
@@ -607,6 +957,7 @@ export class Editor {
       toastMsg = '↓ Server offline — layout downloaded as file';
       toastOk  = true;
       btn.textContent = 'Save';
+      this._dirty = false; this._updateStatus();
     }
 
     btn.disabled = false;
@@ -620,7 +971,7 @@ export class Editor {
     popup.id = 'save-as-popup';
     popup.style.cssText = `
       position:fixed; z-index:9999;
-      background:#1a1a2e; border:1px solid rgba(255,255,255,0.18);
+      background:#111316; border:1px solid rgba(255,255,255,0.18);
       border-radius:8px; padding:14px; min-width:220px;
       box-shadow:0 6px 24px rgba(0,0,0,0.6);
       font-family:var(--font-mono); font-size:13px; color:#ccc;
@@ -673,6 +1024,256 @@ export class Editor {
     setTimeout(() => document.addEventListener('pointerdown', close), 0);
   }
 
+  // ── Pages ────────────────────────────────────────────────────────────────
+
+  /** Switch the page being edited. */
+  _switchPage(id) {
+    this._props.hide();
+    this._selected = null;
+    this._manager.setPage(id);
+    this._fitWorkspace();
+    this._dragGrid.detach();
+    this._dragGrid.attach(this._manager.getWrappers());
+    this._renderPageBar();
+  }
+
+  _renderPageBar() {
+    const bar = this._pageBar;
+    if (!bar) return;
+    bar.replaceChildren();
+    const cur = this._manager.page;
+
+    getPages(this._layout).forEach((p, i) => {
+      const tab = document.createElement('button');
+      tab.className = 'page-tab' + (p.id === cur ? ' active' : '');
+      const num = document.createElement('b');
+      num.textContent = String(i + 1).padStart(2, '0');
+      tab.append(num, document.createTextNode(p.name));
+      tab.title = p.id === cur ? 'Page options' : `Edit ${p.name}`;
+      tab.addEventListener('click', () => {
+        if (p.id !== cur) this._switchPage(p.id);
+        else this._showPageMenu(tab, p);
+      });
+      bar.appendChild(tab);
+    });
+
+    const add = document.createElement('button');
+    add.className = 'page-tab page-add';
+    add.textContent = '+';
+    add.title = 'Add page';
+    add.addEventListener('click', () => this._showPresetMenu(add));
+    bar.appendChild(add);
+  }
+
+  /** Menu opened under an anchor button. items: [{ label, hint?, danger?, disabled?, onPick }] */
+  _openMenu(anchor, items) {
+    document.getElementById('edit-page-menu')?.remove();
+    const box = document.createElement('div');
+    for (const it of items) {
+      const b = document.createElement('button');
+      b.className = 'ed-item' + (it.danger ? ' danger' : '');
+      b.disabled = !!it.disabled;
+      b.innerHTML = '<span></span><small></small>';
+      b.firstChild.textContent = it.label;
+      b.lastChild.textContent = it.hint ?? '';
+      b.addEventListener('click', () => { document.getElementById('edit-popover')?.remove(); it.onPick(); });
+      box.appendChild(b);
+    }
+    const pop = this._openPopover(anchor, box);
+    const r = anchor.getBoundingClientRect();
+    pop.style.left = `${Math.max(8, Math.min(window.innerWidth - pop.offsetWidth - 8, r.left))}px`;
+  }
+
+  _showPresetMenu(anchor) {
+    if (this._locked) { this._toast('Unlock the layout to add pages', false); return; }
+    this._openMenu(anchor, PAGE_PRESETS.map(p => ({
+      label: p.name, hint: p.description, onPick: () => this._addPage(p),
+    })));
+  }
+
+  _showPageMenu(anchor, page) {
+    const pages = getPages(this._layout);
+    const i = pages.findIndex(p => p.id === page.id);
+    if (this._locked) {
+      this._openMenu(anchor, [{ label: 'Rename', onPick: () => this._renamePage(anchor, page) }]);
+      return;
+    }
+    this._openMenu(anchor, [
+      { label: 'Rename', onPick: () => this._renamePage(anchor, page) },
+      { label: 'Page background', hint: 'Image or color for this page only', onPick: () => this._openPageBackground(anchor, page) },
+      { label: 'Duplicate page', onPick: () => this._duplicatePage(page) },
+      { label: 'Move left',  disabled: i <= 0,                onPick: () => this._movePage(page, -1) },
+      { label: 'Move right', disabled: i >= pages.length - 1, onPick: () => this._movePage(page, 1) },
+      { label: 'Delete page', danger: true, disabled: pages.length < 2, onPick: () => this._deletePage(page) },
+    ]);
+  }
+
+  /** Background image and fill for one page. Without one, the page uses the cluster background. */
+  _openPageBackground(anchor, page) {
+    const pg = () => stampPages(this._layout).find(p => p.id === page.id);
+    const form = document.createElement('div');
+    form.className = 'ed-form';
+    const field = (text, control) => {
+      const row = document.createElement('div');
+      row.className = 'ed-field';
+      const l = document.createElement('label');
+      l.textContent = text;
+      row.append(l, control);
+      form.appendChild(row);
+      return row;
+    };
+    const apply = () => { this._onLayoutUpdate(this._layout); };
+
+    const color = document.createElement('input');
+    color.type = 'color';
+    color.value = pg().bg_color ?? this._currentBgColor();
+    color.addEventListener('input', () => { pg().bg_color = color.value; apply(); });
+    field('Color', color);
+
+    const imgBox = document.createElement('div');
+    imgBox.style.cssText = 'display:flex;gap:6px;';
+    const imgBtn = document.createElement('button');
+    imgBtn.className = 'tb-btn';
+    const clearImg = document.createElement('button');
+    clearImg.className = 'tb-btn danger';
+    clearImg.textContent = 'Clear';
+    const file = document.createElement('input');
+    file.type = 'file'; file.accept = 'image/*'; file.style.display = 'none';
+    imgBox.append(clearImg, imgBtn, file);
+    field('Image', imgBox);
+
+    const dim = document.createElement('input');
+    dim.type = 'range'; dim.min = 0; dim.max = 80; dim.step = 5;
+    dim.value = Math.round((pg().bg_dim ?? this._layout.meta?.bg_dim ?? 0.3) * 100);
+    dim.addEventListener('input', () => { pg().bg_dim = dim.value / 100; document.getElementById('dash-root').style.setProperty('--bg-dim', dim.value / 100); this._markUnsaved(); });
+    const dimRow = field('Dim', dim);
+
+    const sync = () => {
+      const has = !!pg().bg_image;
+      imgBtn.textContent = has ? 'Change' : 'Add image';
+      clearImg.style.display = has ? '' : 'none';
+      dimRow.style.display = has ? '' : 'none';
+    };
+    sync();
+    clearImg.addEventListener('click', () => { delete pg().bg_image; sync(); apply(); });
+    imgBtn.addEventListener('click', () => file.click());
+    file.addEventListener('change', async () => {
+      const f = file.files[0];
+      if (!f) return;
+      imgBtn.textContent = 'Uploading…'; imgBtn.disabled = true;
+      try {
+        const fd = new FormData();
+        fd.append('file', f);
+        const res = await authFetch(`${this._apiBase}/api/assets`, { method: 'POST', body: fd });
+        if (!res.ok) throw new Error(await res.text());
+        pg().bg_image = (await res.json()).url;
+        apply();
+      } catch (err) {
+        this._toast(`✗ Upload failed: ${err.message}`, false);
+      } finally {
+        imgBtn.disabled = false; file.value = ''; sync();
+      }
+    });
+
+    const reset = document.createElement('button');
+    reset.className = 'ed-item';
+    reset.innerHTML = '<span>Use the cluster background</span><small>Remove this page\'s own color and image</small>';
+    reset.addEventListener('click', () => {
+      const p = pg();
+      delete p.bg_color; delete p.bg_image; delete p.bg_dim;
+      document.getElementById('edit-popover')?.remove();
+      apply();
+    });
+    form.appendChild(reset);
+    this._openPopover(anchor, form, `Page background: ${page.name}`);
+  }
+
+  _uniquePageName(base) {
+    const names = new Set(getPages(this._layout).map(p => p.name));
+    let name = base, n = 2;
+    while (names.has(name)) name = `${base} ${n++}`;
+    return name;
+  }
+
+  _addPage(preset) {
+    const layout = this._layout;
+    stampPages(layout);
+    const name = this._uniquePageName(preset.id === 'blank' ? 'Page' : preset.name);
+    const id   = newPageId(layout, name);
+    layout.pages.push({ id, name });
+    layout.gauges.push(...preset.build(Theme.get(), id, layout));
+    this._markUnsaved();
+    this._switchPage(id);
+  }
+
+  _duplicatePage(page) {
+    const layout = this._layout;
+    stampPages(layout);
+    const name = this._uniquePageName(`${page.name} copy`);
+    const id   = newPageId(layout, name);
+    const stamp = Date.now().toString(36);
+    const copies = layout.gauges
+      .filter(g => g.page === page.id)
+      .map((g, i) => ({ ...JSON.parse(JSON.stringify(g)), id: `${g.type}_${stamp}${i}`, page: id }));
+    layout.pages.push({ id, name });
+    layout.gauges.push(...copies);
+    this._markUnsaved();
+    this._switchPage(id);
+  }
+
+  _movePage(page, delta) {
+    const pages = stampPages(this._layout);
+    const i = pages.findIndex(p => p.id === page.id), j = i + delta;
+    if (i < 0 || j < 0 || j >= pages.length) return;
+    [pages[i], pages[j]] = [pages[j], pages[i]];
+    this._markUnsaved();
+    this._renderPageBar();
+  }
+
+  async _deletePage(page) {
+    const layout = this._layout;
+    stampPages(layout);
+    if (layout.pages.length < 2) return;
+    const count = layout.gauges.filter(g => g.page === page.id).length;
+    const msg = count
+      ? `Delete page "${page.name}" and its ${count} widget${count === 1 ? '' : 's'}?`
+      : `Delete page "${page.name}"?`;
+    if (!await this._confirm(msg)) return;
+    const idx = layout.pages.findIndex(p => p.id === page.id);
+    layout.gauges = layout.gauges.filter(g => g.page !== page.id);
+    layout.pages.splice(idx, 1);
+    this._props.hide();
+    this._selected = null;
+    // The manager falls back to the first page if the current one is gone.
+    this._onLayoutUpdate(layout);
+  }
+
+  _renamePage(anchor, page) {
+    const input = document.createElement('input');
+    input.className = 'page-tab-input';
+    input.value = page.name;
+    input.maxLength = 24;
+    anchor.replaceWith(input);
+    input.select();
+    input.focus();
+    let done = false;
+    const finish = (commit) => {
+      if (done) return;
+      done = true;
+      const v = input.value.trim();
+      if (commit && v && v !== page.name) {
+        stampPages(this._layout).find(p => p.id === page.id).name = v;
+        this._markUnsaved();
+      }
+      this._renderPageBar();
+    };
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') finish(true);
+      if (e.key === 'Escape') finish(false);
+    });
+    input.addEventListener('blur', () => finish(true));
+  }
+
   _toast(msg, ok = true) {
     const t = document.createElement('div');
     t.textContent = msg;
@@ -707,7 +1308,7 @@ export class Editor {
       `;
       const box = document.createElement('div');
       box.style.cssText = `
-        background:#1a1a2e;border:1px solid rgba(255,255,255,0.18);
+        background:#111316;border:1px solid rgba(255,255,255,0.18);
         border-radius:10px;padding:22px 24px;max-width:300px;width:90%;
         box-shadow:0 8px 32px rgba(0,0,0,0.7);
         font-family:var(--font-mono);color:#ccc;font-size:13px;
@@ -803,7 +1404,7 @@ export class Editor {
     popup.style.cssText = `
       position: fixed;
       z-index: 9999;
-      background: #1a1a2e;
+      background: #111316;
       border: 1px solid rgba(255,255,255,0.18);
       border-radius: 8px;
       padding: 6px 0;
@@ -831,7 +1432,7 @@ export class Editor {
       item.style.cssText = `
         flex: 1; padding: 10px 16px;
         cursor: pointer;
-        color: ${name === this._layoutName ? '#00e676' : '#ccc'};
+        color: ${name === this._layoutName ? '#a98bff' : '#ccc'};
         background: ${name === this._layoutName ? 'rgba(0,230,118,0.06)' : 'transparent'};
       `;
       item.addEventListener('mouseenter', () => { item.style.background = 'rgba(255,255,255,0.06)'; });

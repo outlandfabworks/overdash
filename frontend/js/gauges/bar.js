@@ -1,4 +1,5 @@
 import { BaseGauge } from './base.js';
+import { Theme } from '../theme.js';
 
 const FONTS = {
   rajdhani: 'Rajdhani, monospace',
@@ -16,6 +17,7 @@ export class BarGauge extends BaseGauge {
 
     ctx.clearRect(0, 0, W, H);
 
+    const T     = Theme.get();
     const cfg   = this._cfg;
     const min   = cfg.min ?? 0;
     const max   = cfg.max ?? 100;
@@ -29,8 +31,8 @@ export class BarGauge extends BaseGauge {
     const dispVal    = value === null ? null : value * conv;
     const valClamped = dispVal === null ? min : Math.max(min, Math.min(max, dispVal));
     const pct        = (valClamped - min) / (max - min);
-    const color      = dispVal === null ? 'rgba(255,255,255,0.2)'
-                                        : this._zoneColor(valClamped, zones, '#00e676');
+    const color      = dispVal === null ? T.track
+                                        : this._zoneColor(valClamped, zones, T.ok);
 
     const pad   = 8;
     const labelH = H * 0.14;
@@ -40,14 +42,14 @@ export class BarGauge extends BaseGauge {
     ctx.textAlign    = 'center';
     ctx.textBaseline = 'top';
     ctx.font         = `600 ${labelH * 0.9}px ${ff}`;
-    ctx.fillStyle    = 'rgba(255,255,255,0.55)';
+    ctx.fillStyle    = T.fgDim;
     ctx.fillText(label, W / 2, pad);
 
     // Value text at bottom
     const displayVal = dispVal === null ? '--' : Math.round(valClamped);
     ctx.textBaseline = 'bottom';
     ctx.font         = `700 ${valH}px ${ff}`;
-    ctx.fillStyle    = value === null ? 'rgba(255,255,255,0.3)' : color;
+    ctx.fillStyle    = value === null ? T.fgDim : T.fg;
     ctx.fillText(`${displayVal}${unit}`, W / 2, H - pad);
 
     // Bar area
@@ -57,14 +59,10 @@ export class BarGauge extends BaseGauge {
     const bh = H - by - valH - pad * 2;
 
     // Background track
-    ctx.fillStyle = 'rgba(255,255,255,0.05)';
+    ctx.fillStyle = T.track;
     ctx.beginPath();
     ctx.roundRect(bx, by, bw, bh, 6);
     ctx.fill();
-    // Track border
-    ctx.strokeStyle = 'rgba(255,255,255,0.10)';
-    ctx.lineWidth   = 1;
-    ctx.stroke();
 
     // Zone segments as background stripes
     if (zones) {
@@ -90,8 +88,7 @@ export class BarGauge extends BaseGauge {
     }
 
     // Fill bar
-    ctx.shadowColor = color;
-    ctx.shadowBlur  = 8;
+    if (T.gaugeGlow) { ctx.shadowColor = color; ctx.shadowBlur = Math.min(W, H) * T.gaugeGlow * 2; }
     if (vert) {
       const fillH = bh * pct;
       const fillY = by + bh - fillH;
@@ -110,7 +107,7 @@ export class BarGauge extends BaseGauge {
 
     // Tick lines
     const steps = 5;
-    ctx.strokeStyle = 'rgba(0,0,0,0.4)';
+    ctx.strokeStyle = T.bg;
     ctx.lineWidth   = 1;
     for (let i = 1; i < steps; i++) {
       const frac = i / steps;

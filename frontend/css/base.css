@@ -1,7 +1,7 @@
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
-  --font-mono: 'Rajdhani', 'Courier New', monospace;
+  --font-mono: 'Rajdhani', 'Courier New', monospace;  /* legacy alias, prefer --font-ui */
 }
 
 html, body {
@@ -50,6 +50,9 @@ body.edit-mode #dash-root.has-bg-image > div {
   align-items: center;
   padding: 6px 16px;
   background: var(--bar-bg);
+  border-top: 1px solid var(--line);
+  font-family: var(--font-ui);
+  letter-spacing: 0.08em;
   font-size: 14px;
   color: var(--fg-dim);
   height: 40px;
@@ -57,9 +60,9 @@ body.edit-mode #dash-root.has-bg-image > div {
   position: relative;
 }
 
-.status-connected    { color: #00e676; }
+.status-connected    { color: var(--ok); }
 .status-disconnected {
-  color: #ef5350;
+  color: var(--crit);
   animation: pulse-offline 1.4s ease-in-out infinite;
 }
 
@@ -100,10 +103,17 @@ body.edit-mode #dash-root.has-bg-image > div {
 /* ── Source health dots ─────────────────────────────────────── */
 #source-health { display: flex; gap: 5px; align-items: center; }
 .src-dot { font-size: 15px; line-height: 1; cursor: default; }
-.src-ok  { color: #00e676; }
-.src-err { color: #ef5350; animation: pulse-offline 1s ease-in-out infinite; }
+.src-ok  { color: var(--ok); }
+.src-err { color: var(--crit); animation: pulse-offline 1s ease-in-out infinite; }
 
 /* ── Simulation watermark ───────────────────────────────────── */
+/*
+ * This is the one thing standing between a driver and mistaking fabricated
+ * sensor data for real vehicle telemetry — it has to survive direct sunlight
+ * and any background image a layout might set. High-contrast fill, a solid
+ * scrim behind the text so it doesn't rely on beating whatever's underneath,
+ * and a slow pulse (skipped for prefers-reduced-motion) to catch the eye.
+ */
 #sim-watermark {
   position: fixed;
   top: 50%;
@@ -116,9 +126,46 @@ body.edit-mode #dash-root.has-bg-image > div {
   font-size: clamp(40px, 10vw, 96px);
   font-weight: 900;
   letter-spacing: 0.15em;
-  color: rgba(255, 255, 255, 0.18);
+  color: #ff9a1e;
+  text-shadow: 0 0 12px rgba(255, 154, 30, 0.9), 0 2px 4px rgba(0, 0, 0, 0.8);
   white-space: nowrap;
-  border: 4px solid rgba(255, 255, 255, 0.1);
+  background: rgba(10, 8, 4, 0.82);
+  border: 4px solid #ff9a1e;
   padding: 10px 28px;
   border-radius: 6px;
+  animation: sim-watermark-pulse 2s ease-in-out infinite;
+}
+
+@keyframes sim-watermark-pulse {
+  0%, 100% { opacity: 1; }
+  50%      { opacity: 0.72; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #sim-watermark { animation: none; }
+}
+
+/* ── Pages ──────────────────────────────────────────────────── */
+#dash-root { touch-action: pan-y; }
+body.edit-mode #dash-root { touch-action: none; }
+
+#page-dots { display: flex; gap: 6px; align-items: center; }
+.page-dot {
+  width: 10px; height: 10px; padding: 0;
+  border: 0; border-radius: 5px;
+  background: var(--track);
+  cursor: pointer;
+  /* Touch target stays large while the dot stays small */
+  position: relative;
+  transition: width 0.2s ease, background 0.2s ease;
+}
+.page-dot::after { content: ''; position: absolute; inset: -14px -6px; }
+.page-dot.active { width: 24px; background: var(--accent); }
+.page-dot:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+#dash-root.page-enter > div { animation: page-in 0.22s ease-out; }
+@keyframes page-in { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  #dash-root.page-enter > div { animation: none; }
+  .page-dot { transition: none; }
 }

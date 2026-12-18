@@ -1,4 +1,5 @@
 import { GaugeRegistry } from './gauge_registry.js';
+import { getPages, onPage } from './pages.js';
 
 export class LayoutManager {
   constructor(root, layoutCfg) {
@@ -8,9 +9,21 @@ export class LayoutManager {
     this._wrappers = new Map(); // gaugeId -> wrapper HTMLElement
     this._ro      = null;
     this._signals = {};
+    // Signals that have actually delivered at least one real reading.
+    // WSClient's own staleness tracking only covers signals it has already
+    // seen at least once — a signal that's wired up but has NEVER been
+    // published (dead sensor since boot, a typo'd signal name in a gauge's
+    // config) never enters WSClient's tracking at all, so it would silently
+    // sit there looking like "condition false" forever with no indication
+    // anything's wrong. _armNeverSeenCheck() below closes that gap.
+    this._everSeen = new Set();
+    this._neverSeenTimer = null;
+    this._page = null;          // id of the page being shown
+    this.onPageChange = null;   // (pageId) => void
   }
 
   build() {
+    this._ensurePage();
     const { columns, rows, gap_px } = this._layout.grid;
     const g = gap_px ?? 8;
 
@@ -26,7 +39,8 @@ export class LayoutManager {
       'position: relative',
     ].join('; ');
 
-    for (const def of this._layout.gauges) {
+    const visible = this._layout.gauges.filter(d => onPage(d, this._layout, this._page));
+    for (const def of visible) {
       const wrapper = document.createElement('div');
 
       if (def.pos) {
@@ -50,8 +64,9 @@ export class LayoutManager {
       }
       wrapper.dataset.gaugeId = def.id;
 
+      this._applyWidgetBackground(wrapper, def);
       const canvas = document.createElement('canvas');
-      canvas.style.cssText = 'width:100%; height:100%;';
+      canvas.style.cssText = 'position:relative; z-index:1; width:100%; height:100%;';
       wrapper.appendChild(canvas);
       this._root.appendChild(wrapper);
       this._wrappers.set(def.id, wrapper);
@@ -79,35 +94,128 @@ export class LayoutManager {
       }
     }
 
-    if (this._layout.meta?.bg_color) {
-      document.documentElement.style.setProperty('--bg', this._layout.meta.bg_color);
-    }
-
-    if (this._layout.meta?.bg_image) {
-      this._root.style.backgroundImage    = `url(${this._layout.meta.bg_image})`;
-      this._root.style.backgroundSize     = 'cover';
-      this._root.style.backgroundPosition = 'center';
-      this._root.classList.add('has-bg-image');
-      this._root.style.setProperty('--bg-dim', this._layout.meta.bg_dim ?? 0.3);
-    } else {
-      this._root.style.backgroundImage = '';
-      this._root.classList.remove('has-bg-image');
-    }
+    this._applyBackground();
 
     if (!this._ro) {
       this._ro = new ResizeObserver(() => this._resize());
       this._ro.observe(this._root);
     }
     this._resize();
+    this._armNeverSeenCheck();
+  }
+
+  /**
+   * A grace period after (re)build, flag as stale any signal a gauge on
+   * this layout is watching that has never delivered a single reading —
+   * same "⚠ NO SIGNAL" treatment WSClient's staleness tracking gives a
+   * signal that stops updating, just covering the "never started" case too.
+   * Grace period is a bit longer than WSClient's own STALE_AFTER_MS (5s) so
+   * the two mechanisms don't disagree on a slow-but-fine startup.
+   */
+  _armNeverSeenCheck() {
+    if (this._neverSeenTimer) clearTimeout(this._neverSeenTimer);
+    this._neverSeenTimer = setTimeout(() => {
+      for (const signal of this._gauges.keys()) {
+        if (!this._everSeen.has(signal)) this.markStale(signal, true);
+      }
+    }, 6000);
   }
 
   /** Tear down and rebuild — used by the editor after layout changes. */
   rebuild(newLayout) {
     this._layout = newLayout;
+    this._teardown();
+    this._everSeen.clear();
+    this.build();
+    this.onPageChange?.(this._page);   // page list may have changed
+  }
+
+  /**
+   * Cluster background. A page can override the layout-wide one:
+   *   layout.meta { bg_color, bg_image, bg_dim }  and  page { bg_color, bg_image, bg_dim }
+   */
+  _applyBackground() {
+    const meta = this._layout.meta ?? {};
+    const page = getPages(this._layout).find(p => p.id === this._page);
+    const color = page?.bg_color ?? meta.bg_color;
+    const image = page?.bg_image ?? meta.bg_image;
+    const dim   = page?.bg_dim ?? meta.bg_dim ?? 0.3;
+    const html  = document.documentElement;
+    if (color) html.style.setProperty('--bg', color); else html.style.removeProperty('--bg');
+
+    if (image) {
+      this._root.style.backgroundImage    = `url("${String(image).replace(/"/g, '%22')}")`;
+      this._root.style.backgroundSize     = 'cover';
+      this._root.style.backgroundPosition = 'center';
+      this._root.classList.add('has-bg-image');
+      this._root.style.setProperty('--bg-dim', dim);
+    } else {
+      this._root.style.backgroundImage = '';
+      this._root.classList.remove('has-bg-image');
+    }
+  }
+
+  /** Optional per-widget backdrop: def.background { image, fit, opacity, color }. */
+  _applyWidgetBackground(wrapper, def) {
+    const bg = def.background;
+    if (!bg || (!bg.image && !bg.color)) return;
+    const layer = document.createElement('div');
+    layer.className = 'widget-bg';
+    layer.style.cssText = 'position:absolute; inset:0; z-index:0; pointer-events:none;';
+    if (bg.color) layer.style.backgroundColor = bg.color;
+    if (bg.image) {
+      layer.style.backgroundImage    = `url("${String(bg.image).replace(/"/g, '%22')}")`;
+      layer.style.backgroundRepeat   = 'no-repeat';
+      layer.style.backgroundPosition = 'center';
+      layer.style.backgroundSize     = bg.fit === 'contain' ? 'contain' : bg.fit === 'stretch' ? '100% 100%' : 'cover';
+    }
+    if (typeof bg.opacity === 'number') layer.style.opacity = String(Math.max(0, Math.min(100, bg.opacity)) / 100);
+    wrapper.appendChild(layer);
+  }
+
+  _teardown() {
+    if (this._neverSeenTimer) clearTimeout(this._neverSeenTimer);
     this._root.innerHTML = '';
     this._gauges.clear();
     this._wrappers.clear();
+  }
+
+  // ── Pages ─────────────────────────────────────────────────────────────────
+
+  get pages() { return getPages(this._layout); }
+
+  /** Id of the page being shown. */
+  get page() { this._ensurePage(); return this._page; }
+
+  /** Keep the current page valid (it may have been deleted or renamed). */
+  _ensurePage() {
+    const pages = getPages(this._layout);
+    if (!pages.some(p => p.id === this._page)) this._page = pages[0].id;
+  }
+
+  /**
+   * Show another page. Only that page's widgets exist while it is shown, and
+   * they start with the latest known signal values. Signals already seen stay
+   * "seen" so the no-signal check does not restart on every swipe.
+   */
+  setPage(id) {
+    const pages = getPages(this._layout);
+    if (!pages.some(p => p.id === id) || id === this._page) return;
+    this._page = id;
+    this._teardown();
     this.build();
+    // Fade the new page in; editor rebuilds (which also call build) stay instant.
+    this._root.classList.add('page-enter');
+    clearTimeout(this._enterTimer);
+    this._enterTimer = setTimeout(() => this._root.classList.remove('page-enter'), 300);
+    this.onPageChange?.(id);
+  }
+
+  /** Step to the next or previous page (no wrap-around). */
+  stepPage(delta) {
+    const pages = this.pages;
+    const i = pages.findIndex(p => p.id === this.page) + delta;
+    if (i >= 0 && i < pages.length) this.setPage(pages[i].id);
   }
 
   /** Returns a Map<gaugeId, wrapperEl> — consumed by DragGrid. */
@@ -167,6 +275,12 @@ export class LayoutManager {
     const flat = () => flatCache ?? (flatCache = this._flatSnapshot());
 
     for (const [signal, entry] of Object.entries(signals)) {
+      if (!this._everSeen.has(signal)) {
+        this._everSeen.add(signal);
+        // Clears the "⚠ NO SIGNAL" badge if _armNeverSeenCheck() already
+        // fired for this one before its first real reading came in.
+        this.markStale(signal, false);
+      }
       const list = this._gauges.get(signal);
       if (!list) continue;
       const value = typeof entry === 'object' ? entry.value : entry;
@@ -174,6 +288,14 @@ export class LayoutManager {
         g._isMultiSignal ? g.draw(flat()) : g.draw(value);
       });
     }
+  }
+
+  /** Current value of a single signal, or null if never received. Used by
+   * the editor to check vehicle_speed before allowing edit mode to open. */
+  getSignalValue(name) {
+    const entry = this._signals[name];
+    if (entry === undefined) return null;
+    return typeof entry === 'object' ? entry.value : entry;
   }
 
   _flatSnapshot() {

@@ -10,7 +10,7 @@
   <link rel="manifest" href="manifest.json">
   <link rel="stylesheet" href="css/fonts.css">
   <link rel="stylesheet" href="css/base.css">
-  <link rel="stylesheet" id="theme-stylesheet" href="css/themes/dark.css">
+  <link rel="stylesheet" id="theme-stylesheet" href="css/themes/instrument.css">
   <link rel="stylesheet" href="editor/editor.css">
   <link rel="stylesheet" href="css/dtc_panel.css">
   <link rel="stylesheet" href="css/settings_panel.css">
@@ -20,6 +20,7 @@
   <div id="status-bar">
     <span id="ws-status" class="status-disconnected">OFFLINE</span>
     <span id="source-health"></span>
+    <span id="page-dots" role="tablist" aria-label="Pages"></span>
     <span id="vehicle-name"></span>
     <span id="clock"></span>
   </div>
@@ -32,20 +33,14 @@
     import { API_TOKEN }     from './js/auth.js';
     import { LayoutManager } from './js/layout.js';
     import { GaugeRegistry } from './js/gauge_registry.js';
-    import { CircularGauge } from './js/gauges/circular.js';
-    import { BarGauge }      from './js/gauges/bar.js';
-    import { NumericGauge }  from './js/gauges/numeric.js';
-    import { LightsGauge }     from './js/gauges/lights.js';
-    import { IndicatorGauge }  from './js/gauges/indicator.js';
+    import { Theme }         from './js/theme.js';
+    import { registerBuiltinWidgets } from './js/widgets/index.js';
+    import { markBuiltins, loadUserWidgets } from './js/user_widgets.js';
     import { DTCPanel }      from './js/dtc_panel.js';
     import { SettingsPanel } from './js/settings_panel.js';
     import { Editor }        from './editor/editor.js';
 
-    GaugeRegistry.register('circular', CircularGauge);
-    GaugeRegistry.register('bar',      BarGauge);
-    GaugeRegistry.register('numeric',  NumericGauge);
-    GaugeRegistry.register('lights',    LightsGauge);
-    GaugeRegistry.register('indicator', IndicatorGauge);
+    registerBuiltinWidgets();
 
     await document.fonts.ready;
 
@@ -54,24 +49,107 @@
     const wsUrl      = params.get('ws')     ?? `ws://${location.hostname}:8765`;
     const apiBase    = params.get('api')    ?? `http://${location.hostname}:8080`;
 
+    // Custom widgets from configs/widgets/ (skipped quietly if any fail)
+    markBuiltins();
+    await loadUserWidgets(apiBase);
+
     let layout;
     try {
       const res = await fetch(`${apiBase}/api/layout/${layoutName}`);
       layout = await res.json();
     } catch {
-      layout = await fetch(`configs/layouts/${layoutName}.json`).then(r => r.json());
+      try {
+        const res = await fetch(`configs/layouts/${layoutName}.json`);
+        layout = await res.json();
+      } catch (err) {
+        // Both the API and the static fallback failed — most likely a
+        // corrupted layout file (e.g. power cut mid-write before the
+        // backend's atomic-write fix, or a bad manual edit). Previously
+        // this was an unhandled rejection that silently halted the whole
+        // module script, leaving a blank screen with zero gauges and no
+        // indication anything was wrong. Show something instead of nothing.
+        console.error('Failed to load layout', layoutName, err);
+        document.body.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:center;
+                      height:100vh;background:#0a0a0a;color:#ff9a1e;
+                      font-family:monospace;text-align:center;padding:24px;">
+            <div>
+              <div style="font-size:22px;font-weight:700;margin-bottom:10px;">
+                ⚠ Layout failed to load
+              </div>
+              <div style="font-size:14px;opacity:0.8;">
+                "${layoutName}" could not be read from the server or from disk.
+                The file may be corrupted. Check configs/layouts/${layoutName}.json.
+              </div>
+            </div>
+          </div>`;
+        throw err;
+      }
     }
 
+    // Load the layout's theme and wait for it, so the first draw already has
+    // the right tokens. Gauges read them through Theme.get().
     const themeLink = document.getElementById('theme-stylesheet');
-    themeLink.href  = `css/themes/${layout.meta?.theme ?? 'dark'}.css`;
+    const themeUrl  = new URL(`css/themes/${params.get('theme') ?? layout.meta?.theme ?? 'instrument'}.css`, location.href).href;
+    if (themeLink.href !== themeUrl) {
+      await new Promise(resolve => {
+        themeLink.addEventListener('load',  resolve, { once: true });
+        themeLink.addEventListener('error', resolve, { once: true });
+        themeLink.href = themeUrl;
+      });
+    }
+    Theme.refresh();
     if (layout.meta?.bg_color) {
       document.documentElement.style.setProperty('--bg', layout.meta.bg_color);
     }
-    document.getElementById('vehicle-name').textContent = layout.meta?.name ?? '';
 
     const root    = document.getElementById('dash-root');
     const manager = new LayoutManager(root, layout);
     manager.build();
+
+    // ── Pages: dots, swipe and arrow keys ────────────────────────────────────
+    const dotsEl = document.getElementById('page-dots');
+    function renderPages() {
+      const pages = manager.pages, cur = manager.page;
+      const base  = layout.meta?.name ?? '';
+      document.getElementById('vehicle-name').textContent =
+        pages.length > 1 ? `${base} · ${pages.find(p => p.id === cur)?.name ?? ''}` : base;
+      dotsEl.replaceChildren();
+      if (pages.length < 2) return;
+      for (const p of pages) {
+        const dot = document.createElement('button');
+        dot.className = 'page-dot' + (p.id === cur ? ' active' : '');
+        dot.setAttribute('role', 'tab');
+        dot.setAttribute('aria-label', p.name);
+        dot.setAttribute('aria-selected', p.id === cur ? 'true' : 'false');
+        dot.addEventListener('click', () => manager.setPage(p.id));
+        dotsEl.appendChild(dot);
+      }
+    }
+    manager.onPageChange = renderPages;
+    const startPage = params.get('page');
+    if (startPage) manager.setPage(startPage);
+    renderPages();
+
+    let swipe = null;
+    const editing = () => document.body.classList.contains('edit-mode');
+    root.addEventListener('pointerdown', (e) => {
+      swipe = editing() ? null : { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() };
+    });
+    root.addEventListener('pointerup', (e) => {
+      if (!swipe || swipe.id !== e.pointerId) return;
+      const dx = e.clientX - swipe.x, dy = e.clientY - swipe.y, dt = performance.now() - swipe.t;
+      swipe = null;
+      if (dt < 700 && Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.5) manager.stepPage(dx < 0 ? 1 : -1);
+    });
+    root.addEventListener('pointercancel', () => { swipe = null; });
+    document.addEventListener('keydown', (e) => {
+      if (editing() || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
+      if (e.key === 'ArrowRight') manager.stepPage(1);
+      else if (e.key === 'ArrowLeft') manager.stepPage(-1);
+      else if (/^[1-9]$/.test(e.key)) { const p = manager.pages[+e.key - 1]; if (p) manager.setPage(p.id); }
+    });
 
     // DTC panel — listens for 'overdash:show-dtcs' events from LightsGauge clicks
     const dtcPanel      = new DTCPanel();

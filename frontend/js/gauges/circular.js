@@ -1,4 +1,5 @@
 import { BaseGauge } from './base.js';
+import { Theme } from '../theme.js';
 
 const DEG = Math.PI / 180;
 
@@ -174,7 +175,7 @@ export class CircularGauge extends BaseGauge {
     const zones      = cfg.zones ?? [];
     const label      = cfg.label ?? '';
     const conv       = cfg.unit_conversion ?? 1;
-    const style      = cfg.style ?? 'oem';
+    const style      = cfg.style ?? Theme.get().gaugeStyle ?? 'instrument';
 
     // Appearance overrides (null = use style default)
     const tickStyle   = cfg.tick_style   ?? 'lines';
@@ -199,7 +200,7 @@ export class CircularGauge extends BaseGauge {
     const zoneColor  = dispVal === null
       ? 'rgba(255,255,255,0.25)'
       : this._zoneColor(valClamped, zones, '#ffffff');
-    const displayStr = dispVal === null ? '--' : Math.round(valClamped).toString();
+    const displayStr = dispVal === null ? '--' : valClamped.toFixed(cfg.decimals ?? 0);
 
     const p = { cx, cy, outerR, bezelW, faceR,
                 min, max, startDeg, sweepDeg, majorTicks, minorTicks,
@@ -208,9 +209,92 @@ export class CircularGauge extends BaseGauge {
                 tickStyle, tickColor, labelStyle, labelColor,
                 needleStyle, needleColor, faceImage };
 
-    if      (style === 'minimal') this._drawMinimal(ctx, p);
+    if      (style === 'instrument') this._drawInstrument(ctx, p);
+    else if (style === 'minimal') this._drawMinimal(ctx, p);
     else if (style === 'retro')   this._drawRetro(ctx, p);
     else                          this._drawOem(ctx, p);
+  }
+
+  // ── Instrument — theme-driven arc gauge (the default) ────────────────────
+  // Colours, glow and needle-or-marker all come from the active theme tokens.
+
+  _drawInstrument(ctx, p) {
+    const { cx, cy, faceR, min, max, startDeg, sweepDeg, zones, label, pct,
+            needleAng, displayStr, hasValue,
+            tickStyle, tickColor, labelStyle, labelColor,
+            needleStyle, needleColor, faceImage } = p;
+    const T = Theme.get();
+
+    const startRad = startDeg * DEG;
+    const endRad   = (startDeg + sweepDeg) * DEG;
+    const value    = min + pct * (max - min);
+    const arcColor = hasValue ? this._zoneColor(value, zones, T.accent) : T.track;
+
+    if (faceImage) this._paintFaceImg(ctx, faceImage, cx, cy, faceR);
+
+    const trackR = faceR * 0.85;
+    const trackW = faceR * 0.062;
+
+    // Track
+    ctx.beginPath(); ctx.arc(cx, cy, trackR, startRad, endRad);
+    ctx.strokeStyle = T.track; ctx.lineWidth = trackW; ctx.lineCap = 'round'; ctx.stroke();
+
+    // Zone ring, just outside the track
+    const ringR = trackR + faceR * 0.075;
+    for (const z of zones) {
+      const a0 = (startDeg + ((z.min - min) / (max - min)) * sweepDeg) * DEG;
+      const a1 = (startDeg + ((z.max - min) / (max - min)) * sweepDeg) * DEG;
+      ctx.beginPath(); ctx.arc(cx, cy, ringR, a0, a1);
+      ctx.strokeStyle = z.color; ctx.lineWidth = Math.max(2, faceR * 0.013); ctx.lineCap = 'butt';
+      ctx.stroke();
+    }
+
+    // Value arc
+    const glow = T.gaugeGlow * faceR;
+    if (hasValue && pct > 0.003) {
+      ctx.beginPath(); ctx.arc(cx, cy, trackR, startRad, startRad + pct * sweepDeg * DEG);
+      ctx.strokeStyle = arcColor; ctx.lineWidth = trackW; ctx.lineCap = 'round';
+      if (glow) { ctx.shadowColor = arcColor; ctx.shadowBlur = glow; }
+      ctx.stroke(); ctx.shadowBlur = 0;
+    }
+
+    // Ticks and numerals
+    const tickOutR = trackR - faceR * 0.087;
+    const majLen   = faceR * 0.062;
+    const minLen   = faceR * 0.030;
+    this._paintTicks(ctx, p, tickOutR, majLen, minLen,
+      { color: tickColor ?? T.tickMajor, width: Math.max(1.5, faceR * 0.009) },
+      { color: tickColor ?? T.tickMinor, width: Math.max(1, faceR * 0.0065) },
+      tickStyle);
+    this._paintLabels(ctx, p, trackR - faceR * 0.20,
+      `600 ${faceR * 0.085}px ${T.font}`, labelColor ?? T.label, labelStyle);
+
+    // Needle (some themes) or marker dot at the arc tip
+    if (T.gaugeNeedle) {
+      const nc = needleColor ?? (hasValue ? T.needle : T.track);
+      if (glow && hasValue) { ctx.shadowColor = nc; ctx.shadowBlur = glow * 0.8; }
+      this._paintNeedle(ctx, cx, cy, needleAng, faceR, trackR - trackW, faceR * 0.10,
+        nc, needleStyle === 'classic' ? 'thin' : needleStyle, faceR * 0.012 * 2.2);
+      ctx.shadowBlur = 0;
+      ctx.beginPath(); ctx.arc(cx, cy, faceR * 0.035, 0, Math.PI * 2);
+      ctx.fillStyle = nc; ctx.fill();
+    } else if (hasValue) {
+      const tx = cx + Math.cos(needleAng) * trackR;
+      const ty = cy + Math.sin(needleAng) * trackR;
+      ctx.beginPath(); ctx.arc(tx, ty, faceR * 0.026, 0, Math.PI * 2);
+      ctx.fillStyle = T.fg; ctx.fill();
+      ctx.strokeStyle = T.bg; ctx.lineWidth = 2; ctx.stroke();
+    }
+
+    // Value and label
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font      = `600 ${faceR * 0.34}px ${T.font}`;
+    ctx.fillStyle = hasValue ? T.fg : T.fgDim;
+    const vy = T.gaugeNeedle ? cy + faceR * 0.36 : cy + faceR * 0.06;
+    ctx.fillText(displayStr, cx, vy);
+    ctx.font      = `600 ${faceR * 0.075}px ${T.font}`;
+    ctx.fillStyle = T.fgDim;
+    if (label) ctx.fillText(label.toUpperCase().split('').join('\u200A'), cx, vy + faceR * (T.gaugeNeedle ? 0.20 : 0.24));
   }
 
   // ── OEM — dark navy face, chrome bezel ───────────────────────────────────

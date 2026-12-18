@@ -1,0 +1,28 @@
+/* Instrument: clean OEM-style cluster. The default theme.
+ * Every colour a gauge or panel uses comes from these tokens, so a theme
+ * is just one file that redefines them. Gauges read them through js/theme.js. */
+:root {
+  --bg:        #0b0d10;   /* ground */
+  --bar-bg:    #0b0d10;
+  --panel:     #12161b;
+  --panel-2:   #181d24;
+  --line:      #262d36;
+  --fg:        #eef1f4;
+  --fg-dim:    #98a3b0;
+
+  --accent:    #4cc3ff;
+  --ok:        #3ddc97;
+  --warn:      #ffb02e;
+  --crit:      #ff5d4f;
+
+  --track:      #1c2229;  /* empty part of an arc or bar */
+  --tick-major: #cfd6dd;
+  --tick-minor: #56626f;
+  --label:      #98a3b0;  /* dial numerals */
+  --needle:     #eef1f4;
+
+  --gauge-style:  instrument;  /* default circular gauge style */
+  --gauge-needle: 0;           /* 1 = draw a needle, 0 = marker dot on the arc */
+  --gauge-glow:   0;           /* glow blur as a fraction of gauge radius */
+  --font-ui:      'Rajdhani', 'Courier New', monospace;
+}

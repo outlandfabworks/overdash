@@ -4,6 +4,8 @@
  * no ghost elements are needed; CSS grid position is updated live during
  * the drag and committed to the layout object on pointerup.
  */
+import { onPage, getPages } from '../js/pages.js';
+
 export class DragGrid {
   /**
    * @param {HTMLElement}   root
@@ -11,7 +13,8 @@ export class DragGrid {
    * @param {function}      onUpdate     — called after every committed layout change
    * @param {function}      onSelect     — called with gaugeId when user clicks a gauge
    */
-  constructor(root, layout, onUpdate, onSelect, onDelete, onDuplicate) {
+  constructor(root, layout, onUpdate, onSelect, onDelete, onDuplicate, getPage) {
+    this._getPage     = getPage;
     this._root        = root;
     this._layout      = layout;
     this._onUpdate    = onUpdate;
@@ -19,7 +22,9 @@ export class DragGrid {
     this._onDelete    = onDelete;
     this._onDuplicate = onDuplicate;
     this._overlays = new Map(); // gaugeId -> overlay div
-    this._boundResize = () => this._repositionAll();
+    this._locked   = false;
+    this.onInfo    = null;      // (def, col, row, colspan, rowspan) while moving or resizing
+    this._boundResize = () => this.redrawGrid();
   }
 
   attach(wrapperMap) {
@@ -44,6 +49,12 @@ export class DragGrid {
     window.removeEventListener('resize', this._boundResize);
   }
 
+  /** Locked: widgets can be selected but not moved, resized, duplicated or deleted. */
+  setLocked(v) { this._locked = !!v; }
+
+  /** Redraw the grid lines after the workspace size changed. */
+  redrawGrid() { if (this._gridCanvas) this._drawGridOverlay(); }
+
   updateSelected(id) {
     for (const [oid, ov] of this._overlays) {
       ov.classList.toggle('selected', oid === id);
@@ -51,6 +62,39 @@ export class DragGrid {
   }
 
   // ── internal ────────────────────────────────────────────────
+
+  // Alignment guides: dashed lines where the edges or centre of the dragged
+  // widget line up with another widget on this page, or with the page centre.
+  _showGuides(def, col, row, cs, rs) {
+    this._clearGuides();
+    const { cols, rows, gap, cellW, cellH } = this._cellMetrics();
+    const cur = this._getPage?.() ?? getPages(this._layout)[0].id;
+    const xs = new Set(), ys = new Set();
+    const units = (a, n) => [a * 2, (a + n) * 2, a * 2 + n];   // start, end, centre in half cells
+    const mineX = units(col, cs), mineY = units(row, rs);
+    const theirX = [cols], theirY = [rows];                     // page centre
+    for (const g of this._layout.gauges) {
+      if (g.id === def.id || !g.grid || !onPage(g, this._layout, cur)) continue;
+      theirX.push(...units(g.grid.col, g.grid.colspan || 1));
+      theirY.push(...units(g.grid.row, g.grid.rowspan || 1));
+    }
+    for (const m of mineX) if (theirX.includes(m)) xs.add(m);
+    for (const m of mineY) if (theirY.includes(m)) ys.add(m);
+    const line = (cls, pos) => {
+      const d = document.createElement('div');
+      d.className = `edit-guide ${cls}`;
+      d.style[cls === 'v' ? 'left' : 'top'] = `${pos}px`;
+      this._root.appendChild(d);
+      this._guides.push(d);
+    };
+    for (const u of xs) line('v', gap + (u / 2) * (cellW + gap) - gap / 2);
+    for (const u of ys) line('h', gap + (u / 2) * (cellH + gap) - gap / 2);
+  }
+
+  _clearGuides() {
+    for (const d of this._guides ?? []) d.remove();
+    this._guides = [];
+  }
 
   _defById(id) {
     return this._layout.gauges.find(g => g.id === id);
@@ -77,6 +121,7 @@ export class DragGrid {
   _hasOverlap(skipId, col, row, colspan, rowspan) {
     return this._layout.gauges.some(g => {
       if (g.id === skipId || g.pos) return false;  // pos gauges float freely
+      if (!onPage(g, this._layout, this._getPage?.() ?? getPages(this._layout)[0].id)) return false;
       const gc = g.grid;
       return col < gc.col + (gc.colspan || 1) &&
              col + colspan > gc.col &&
@@ -149,7 +194,7 @@ export class DragGrid {
 
     const chip = document.createElement('div');
     chip.className = 'gauge-label-chip';
-    chip.textContent = def.pos ? (def.config?.id ?? 'indicator') : (def.signal ?? def.type);
+    chip.textContent = def.config?.label || (def.pos ? (def.config?.id ?? 'indicator') : (def.signal ?? def.type));
     overlay.appendChild(chip);
 
     const dupeBtn = document.createElement('button');
@@ -189,6 +234,7 @@ export class DragGrid {
       overlay.addEventListener('pointerdown', (e) => {
         if (e.target === resizeHandle || e.target === deleteBtn || e.target === dupeBtn) return;
         e.preventDefault();
+        if (this._locked) { this._onSelect(def.id); return; }
         overlay.setPointerCapture(e.pointerId);
         dragging  = true; hasMoved = false;
         startPtrX = e.clientX; startPtrY = e.clientY;
@@ -226,6 +272,7 @@ export class DragGrid {
 
       resizeHandle.addEventListener('pointerdown', (e) => {
         e.preventDefault(); e.stopPropagation();
+        if (this._locked) return;
         resizeHandle.setPointerCapture(e.pointerId);
         resizing = true;
       });
@@ -255,6 +302,7 @@ export class DragGrid {
       overlay.addEventListener('pointerdown', (e) => {
         if (e.target === resizeHandle || e.target === deleteBtn || e.target === dupeBtn) return;
         e.preventDefault();
+        if (this._locked) { this._onSelect(def.id); return; }
         overlay.setPointerCapture(e.pointerId);
         dragging  = true; hasMoved = false;
         startPtrX = e.clientX; startPtrY = e.clientY;
@@ -280,11 +328,14 @@ export class DragGrid {
         overlay.classList.toggle('drag-valid',   valid);
         overlay.classList.toggle('drag-invalid', !valid);
         this._applyGridPos(wrapper, col, row, cs, rs);
+        this._showGuides(def, col, row, cs, rs);
+        this.onInfo?.(def, col, row, cs, rs);
       });
 
       overlay.addEventListener('pointerup', (e) => {
         if (!dragging) return;
         dragging = false;
+        this._clearGuides();
         overlay.classList.remove('drag-valid', 'drag-invalid');
         if (!hasMoved) { this._onSelect(def.id); this._onUpdate(this._layout); return; }
         const cs = def.grid.colspan || 1;
@@ -304,6 +355,7 @@ export class DragGrid {
 
       resizeHandle.addEventListener('pointerdown', (e) => {
         e.preventDefault(); e.stopPropagation();
+        if (this._locked) return;
         resizeHandle.setPointerCapture(e.pointerId);
         resizing = true;
       });
@@ -317,13 +369,12 @@ export class DragGrid {
         def.grid.colspan = Math.min(newCs, cols - def.grid.col);
         def.grid.rowspan = Math.min(newRs, rows - def.grid.row);
         this._applyGridPos(wrapper, def.grid.col, def.grid.row, def.grid.colspan, def.grid.rowspan);
-        chip.textContent = `${def.signal}  ${def.grid.colspan}×${def.grid.rowspan}`;
+        this.onInfo?.(def, def.grid.col, def.grid.row, def.grid.colspan, def.grid.rowspan);
       });
 
       resizeHandle.addEventListener('pointerup', () => {
         if (!resizing) return;
         resizing = false;
-        chip.textContent = def.signal ?? def.type;
         this._onUpdate(this._layout);
       });
     }

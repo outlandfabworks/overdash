@@ -22,11 +22,15 @@ export function authHeaders(extra = {}) {
 
 /** Drop-in replacement for fetch() that automatically adds the auth header. */
 export function authFetch(url, options = {}) {
+  // Default to JSON only for string bodies (layouts, settings). A FormData body
+  // must go out without a Content-Type so the browser can add the multipart
+  // boundary; forcing JSON here made every image upload fail with a 500.
+  const wantsJson = typeof options.body === 'string' && !('Content-Type' in (options.headers ?? {}));
   return fetch(url, {
     ...options,
     headers: {
       ...authHeaders(options.headers ?? {}),
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(wantsJson ? { 'Content-Type': 'application/json' } : {}),
     },
   });
 }

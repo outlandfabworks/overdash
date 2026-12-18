@@ -1,4 +1,30 @@
 import { authFetch } from '../js/auth.js';
+import { GaugeRegistry } from '../js/gauge_registry.js';
+import { Theme } from '../js/theme.js';
+import { CircularGauge } from '../js/gauges/circular.js';
+import { buildSignalPicker } from './signal_picker.js';
+import { backgroundSection } from '../js/widgets/common.js';
+
+// "a.b" style paths so a field can edit def.background.image
+const getPath = (o, path) => path.split('.').reduce((x, k) => x?.[k], o);
+function setPath(o, path, v) {
+  const keys = path.split('.');
+  const last = keys.pop();
+  let t = o;
+  for (const k of keys) t = (t[k] ??= {});
+  t[last] = v;
+}
+function delPath(o, path) {
+  const keys = path.split('.');
+  const chain = [o];
+  for (const k of keys.slice(0, -1)) { if (!chain.at(-1)?.[k]) return; chain.push(chain.at(-1)[k]); }
+  delete chain.at(-1)[keys.at(-1)];
+  // prune parents that became empty
+  for (let i = chain.length - 1; i > 0; i--) {
+    if (Object.keys(chain[i]).length) break;
+    delete chain[i - 1][keys[i - 1]];
+  }
+}
 
 /**
  * PropertiesPanel — slide-in right panel for editing all gauge config
@@ -22,12 +48,21 @@ export class PropertiesPanel {
     this._currentDef = gaugeDef;
     this._signals    = signals;
     this._render();
-    this._panel.classList.add('visible');
+    this._panel.classList.add('open');
   }
 
+  /** Nothing selected: show the empty state (used while the editor is open). */
   hide() {
-    this._panel.classList.remove('visible');
     this._currentDef = null;
+    this._panel.classList.remove('open');
+    this._renderEmpty();
+  }
+
+  /** Editor closed: clear the panel completely. */
+  close() {
+    this._currentDef = null;
+    this._panel.classList.remove('open');
+    this._panel.replaceChildren();
   }
 
   // ── private ──────────────────────────────────────────────────
@@ -38,45 +73,53 @@ export class PropertiesPanel {
     return el;
   }
 
+  _renderEmpty() {
+    this._panel.replaceChildren();
+    const el = document.createElement('div');
+    el.className = 'prop-empty';
+    el.innerHTML = '<b>Nothing selected</b>Tap a widget on the page to edit its signal, range and colors. Tap a part on the left to add one.';
+    this._panel.appendChild(el);
+  }
+
   _render() {
+    this._secN = 0;
     const def = this._currentDef;
     if (!def) return;
 
     this._panel.innerHTML = '';
+    this._summaries = [];
+    const widget = GaugeRegistry.get(def.type);
 
     // Header
     const hdr = document.createElement('div');
     hdr.className = 'prop-header';
-    hdr.innerHTML = `<span>Gauge: ${def.id}</span>`;
+    const ttl = document.createElement('span');
+    ttl.className = 'prop-title';
+    ttl.textContent = def.config?.label || def.config?.id || def.id;
+    const sub = document.createElement('span');
+    sub.className = 'prop-sub';
+    sub.textContent = `${widget?.name ?? def.type} · ${def.id}`;
     const closeBtn = document.createElement('button');
     closeBtn.className = 'prop-close';
     closeBtn.textContent = '×';
+    closeBtn.setAttribute('aria-label', 'Close inspector');
     closeBtn.addEventListener('click', () => this.hide());
-    hdr.appendChild(closeBtn);
+    hdr.append(ttl, sub, closeBtn);
     this._panel.appendChild(hdr);
 
-    // Basic section
-    this._panel.appendChild(this._sectionBasic(def));
-
-    // Grid position / size
+    this._panel.appendChild(this._sectionBasic(def, widget));
     this._panel.appendChild(this._sectionGrid(def));
 
-    // Type-specific
-    if (['circular', 'bar'].includes(def.type)) {
-      this._panel.appendChild(this._sectionRange(def));
-      this._panel.appendChild(this._sectionZones(def));
-    }
-    if (def.type === 'bar') {
-      this._panel.appendChild(this._sectionBarOptions(def));
-    }
-    if (def.type === 'circular') {
-      this._panel.appendChild(this._sectionCircularOptions(def));
-    }
-    if (def.type === 'numeric') {
-      this._panel.appendChild(this._sectionNumericOptions(def));
-    }
-    if (def.type === 'indicator') {
-      this._panel.appendChild(this._sectionIndicatorOptions(def));
+    // Everything below is generated from the widget's declared settings.
+    for (const section of [...(widget?.settings ?? []), backgroundSection()]) {
+      const fields = section.fields.filter(f => !f.when || f.when(def.config, def));
+      if (!fields.length) continue;
+      const sec = this._section(section.title);
+      for (const f of fields) {
+        const node = this._field(f, def);
+        if (node) sec.appendChild(node);
+      }
+      this._panel.appendChild(sec);
     }
 
     // Delete
@@ -95,7 +138,11 @@ export class PropertiesPanel {
     sec.className = 'prop-section';
     const t = document.createElement('div');
     t.className = 'prop-section-title';
-    t.textContent = title;
+    const n = document.createElement('i');
+    n.textContent = String(++this._secN).padStart(2, '0');
+    const label = document.createElement('span');
+    label.textContent = title;
+    t.append(n, label);
     sec.appendChild(t);
     return sec;
   }
@@ -267,67 +314,95 @@ export class PropertiesPanel {
     return this._row(labelText, wrap, hint);
   }
 
-  _signalInput(value, onchange) {
-    // Searchable combobox: text input + datalist for autocomplete
-    // Works on both mouse and touch; user can type to filter
+  /** Row with a search box plus live-value matches under it. Returns a fragment. */
+  _signalRow(labelText, value, onchange, hint) {
+    const { input, results } = buildSignalPicker({
+      signals: this._signals ?? [],
+      value,
+      history: this.signalHistory,
+      onPick: (v) => { onchange(v); this._emit(); },
+    });
     const wrap = document.createElement('div');
-    wrap.style.cssText = 'flex:1; position:relative;';
-
-    const listId = `sig-dl-${Math.random().toString(36).slice(2)}`;
-    const dl = document.createElement('datalist');
-    dl.id = listId;
-    for (const s of (this._signals ?? [])) {
-      const opt = document.createElement('option');
-      opt.value = s;
-      dl.appendChild(opt);
-    }
-
-    const input = document.createElement('input');
-    input.type        = 'text';
-    input.value       = value ?? '';
-    input.placeholder = this._signals?.length ? 'Type to search…' : 'Enter signal name';
-    input.setAttribute('list', listId);
-    input.style.cssText = 'width:100%;';
-    input.addEventListener('input',  () => { onchange(input.value); this._emit(); });
-    input.addEventListener('change', () => { onchange(input.value); this._emit(); });
-
+    wrap.className = 'sig-field';
     wrap.appendChild(input);
-    wrap.appendChild(dl);
-    return wrap;
+    const frag = document.createDocumentFragment();
+    frag.append(this._row(labelText, wrap, hint), results);
+    return frag;
+  }
+
+  /** Row of picture tiles (used for dial styles). Each tile is a live mini dial. */
+  _tileSelect(f, current, onchange) {
+    const row = document.createElement('div');
+    row.className = 'tile-row';
+    const T = Theme.get();
+    for (const [value, label] of f.options) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'tile-opt' + ((current ?? '') === value ? ' on' : '');
+      const cv = document.createElement('canvas');
+      cv.width = cv.height = 112;
+      const span = document.createElement('span');
+      span.textContent = label;
+      b.append(cv, span);
+      try {
+        const style = value || T.gaugeStyle;
+        const g = new CircularGauge(cv, {
+          style, min: 0, max: 100, major_ticks: 4, minor_ticks: 2, label: '',
+          zones: [{ min: 0, max: 70, color: T.ok }, { min: 70, max: 100, color: T.crit }],
+          label_style: 'none',
+        });
+        g.draw(62);
+      } catch { /* preview is decoration only */ }
+      b.addEventListener('click', () => { onchange(value); this._render(); });
+      row.appendChild(b);
+    }
+    return row;
   }
 
   _emit() {
+    for (const [el, f] of this._summaries ?? []) el.innerHTML = f.html(this._currentDef.config);
     this._onChange(this._currentDef);
   }
 
   // ── sections ─────────────────────────────────────────────────
 
-  _sectionBasic(def) {
+  _sectionBasic(def, widget) {
     const sec = this._section('Identity');
     const cfg = def.config;
 
-    if (def.type !== 'indicator') {
-      sec.appendChild(this._row('Signal',
-        this._signalInput(def.signal, v => { def.signal = v; }),
-        'The data bus signal this gauge reads. Pick from the list — these are the values your vehicle is currently sending.'));
+    if (widget?.usesSignal !== false) {
+      sec.appendChild(this._signalRow('Signal', def.signal, v => { def.signal = v; },
+        'The data bus signal this widget reads. Pick from the list of values your vehicle is currently sending.'));
     }
 
+    // Type list comes from the registry, so new widgets show up here by themselves.
+    const types = GaugeRegistry.list().filter(w => w.addable || w.type === def.type)
+                                      .map(w => [w.type, w.name]);
+    if (!types.some(([t]) => t === def.type)) types.push([def.type, def.type]);
     sec.appendChild(this._row('Type',
-      this._selectInput(
-        [['circular','Circular'],['bar','Bar'],['numeric','Numeric'],['indicator','Indicator']],
-        def.type,
-        v => { def.type = v; this._render(); }),
-      'The visual style of this gauge. Changing type resets some settings.'));
+      this._selectInput(types, def.type, v => { def.type = v; this._render(); }),
+      'The kind of widget. Settings that do not apply to the new type are ignored.'));
 
     sec.appendChild(this._row('Label',
       this._textInput(cfg.label, v => { cfg.label = v; }),
-      'Text shown on the gauge face (e.g. "RPM", "COOLANT"). Leave blank to hide it.'));
+      'Text shown on the widget (for example "RPM" or "COOLANT"). Leave blank to hide it.'));
+
+    // Only meaningful when the layout has more than one page.
+    const info = this.pageInfo?.();
+    if (info && info.pages.length > 1) {
+      sec.appendChild(this._row('Show on',
+        this._selectInput([['page', 'This page only'], ['*', 'Every page']],
+          def.page === '*' ? '*' : 'page',
+          v => { def.page = v === '*' ? '*' : info.current; }),
+        'Show this widget on every page (good for a warning-light strip) or only on the page it was added to.'));
+    }
 
     return sec;
   }
 
   _sectionGrid(def) {
     const sec = this._section('Position & Size');
+    sec.classList.add('prop-geometry');
 
     if (def.pos) {
       // Free-float gauge — show % position/size controls
@@ -349,72 +424,6 @@ export class PropertiesPanel {
     sec.appendChild(row('Row',     'row',     0, 'Which grid row this gauge starts in (0 = topmost).'));
     sec.appendChild(row('Width',   'colspan', 1, 'How many columns wide this gauge spans.'));
     sec.appendChild(row('Height',  'rowspan', 1, 'How many rows tall this gauge spans.'));
-    return sec;
-  }
-
-  _sectionRange(def) {
-    const sec = this._section('Range');
-    const cfg = def.config;
-    sec.appendChild(this._row('Min', this._numberInput(cfg.min, v => { cfg.min = v; }, { step: 'any' }),
-      'The lowest value on the scale. Anything at or below this sits at the start of the gauge.'));
-    sec.appendChild(this._row('Max', this._numberInput(cfg.max, v => { cfg.max = v; }, { step: 'any' }),
-      'The highest value on the scale. Anything at or above this pegs at the end of the gauge.'));
-    return sec;
-  }
-
-  _sectionZones(def) {
-    const sec = this._section('Color Zones');
-    const cfg = def.config;
-    if (!cfg.zones) cfg.zones = [];
-
-    const renderZones = () => {
-      // Clear existing zone rows (keep title)
-      while (sec.children.length > 1) sec.removeChild(sec.lastChild);
-
-      cfg.zones.forEach((z, i) => {
-        const row = document.createElement('div');
-        row.className = 'zone-row';
-
-        const col = this._colorInput(z.color, v => { z.color = v; this._emit(); });
-        const mn  = document.createElement('input');
-        mn.type = 'number'; mn.className = ''; mn.value = z.min;
-        mn.addEventListener('input', () => { z.min = parseFloat(mn.value); this._emit(); });
-
-        const dash = document.createElement('span');
-        dash.textContent = '–';
-        dash.style.color = '#555';
-
-        const mx = document.createElement('input');
-        mx.type = 'number'; mx.value = z.max;
-        mx.addEventListener('input', () => { z.max = parseFloat(mx.value); this._emit(); });
-
-        const del = document.createElement('button');
-        del.className = 'zone-del';
-        del.textContent = '×';
-        del.addEventListener('click', () => {
-          cfg.zones.splice(i, 1);
-          this._emit();
-          renderZones();
-        });
-
-        mn.style.cssText = mx.style.cssText = 'width:56px;background:#12141e;color:#e0e0e0;border:1px solid rgba(255,255,255,0.15);border-radius:4px;padding:2px 5px;font-family:var(--font-mono);font-size:11px;';
-        row.append(col, mn, dash, mx, del);
-        sec.appendChild(row);
-      });
-
-      const addBtn = document.createElement('button');
-      addBtn.className = 'btn-add-zone';
-      addBtn.textContent = '+ Add Zone';
-      addBtn.addEventListener('click', () => {
-        const last = cfg.zones[cfg.zones.length - 1];
-        cfg.zones.push({ min: last?.max ?? 0, max: (last?.max ?? 0) + 10, color: '#00e676' });
-        this._emit();
-        renderZones();
-      });
-      sec.appendChild(addBtn);
-    };
-
-    renderZones();
     return sec;
   }
 
@@ -475,288 +484,276 @@ export class PropertiesPanel {
     ));
   }
 
-  _sectionBarOptions(def) {
-    const sec = this._section('Bar Options');
+  // ── schema-driven fields ─────────────────────────────────────
+  // Each widget declares `settings` (see js/widgets/README.md). This turns one
+  // field description into a control and wires it to def.config (or def).
+
+  _field(f, def) {
     const cfg = def.config;
-    sec.appendChild(this._row('Orientation',
-      this._selectInput([['vertical','Vertical'],['horizontal','Horizontal']],
-        cfg.orientation ?? 'vertical',
-        v => { cfg.orientation = v; })));
-    sec.appendChild(this._rowUnit(def));
-    sec.appendChild(this._row('Font',
-      this._selectInput(
-        [['rajdhani','Rajdhani'],['arial','Arial'],['impact','Impact'],['mono','Monospace']],
-        cfg.font_family ?? 'rajdhani',
-        v => { cfg.font_family = v; })));
-    return sec;
+    const store = f.target === 'def' ? def : cfg;
+    const get = () => getPath(store, f.key);
+    const set = (v) => {
+      if (v === undefined || v === null || (v === '' && f.emptyIsUnset) || v === f.emptyIs) delPath(store, f.key);
+      else setPath(store, f.key, v);
+      if (f.alsoDef) def[f.key] = v;
+      if (f.rerender) this._render();
+    };
+    const val = () => get() ?? f.default;
+
+    switch (f.type) {
+      case 'text':
+        return this._row(f.label, this._textInput(val(), set), f.hint);
+      case 'number': {
+        const opts = {};
+        for (const k of ['step', 'min']) if (f[k] !== undefined) opts[k] = f[k];
+        return this._row(f.label, this._numberInput(val(), v => {
+          if (Number.isNaN(v)) return;
+          if (f.round) v = Math.round(v);
+          if (f.min !== undefined) v = Math.max(f.min, v);
+          if (f.max !== undefined) v = Math.min(f.max, v);
+          set(v);
+        }, opts), f.hint);
+      }
+      case 'select':
+        if (f.ui === 'tiles') return this._tileSelect(f, val(), (v) => { set(v); this._emit(); });
+        return this._row(f.label, this._selectInput(f.options, val() ?? '', set), f.hint);
+      case 'color':
+        return this._row(f.label, this._colorInput(val() ?? Theme.get().fg, set), f.hint);
+      case 'color_auto':
+        return this._colorOrAutoRow(f.label, get() ?? null, f.hint, f.fallback ?? '#e0e0e0', v => set(v || undefined));
+      case 'bool': {
+        const [on, off] = f.labels ?? ['On', 'Off'];
+        return this._row(f.label, this._selectInput([['on', on], ['off', off]],
+          (val() === false) ? 'off' : 'on', v => set(v === 'on')), f.hint);
+      }
+      case 'signal':
+        return this._signalRow(f.label, get(), set, f.hint);
+      case 'unit':
+        return this._rowUnit(def);
+      case 'zones':
+        return this._zones(cfg, f.key ?? 'zones', {
+          addLabel: '+ Add Zone',
+          blank: (last) => ({ min: last?.max ?? 0, max: (last?.max ?? 0) + 10, color: Theme.get().ok }),
+          fields: ['min', 'max'],
+        });
+      case 'thresholds':
+        return this._listEditor(cfg, f.key ?? 'thresholds', {
+          title: 'Thresholds (≤ max → color)',
+          addLabel: '+ Add Threshold',
+          blank: () => ({ max: 100, color: Theme.get().ok }),
+          fields: ['max'],
+        });
+      case 'image':
+        return this._imageField(get, (v) => set(v), f.label);
+      case 'summary': {
+        const el = document.createElement('div');
+        el.className = 'indicator-summary';
+        el.innerHTML = f.html(cfg);
+        this._summaries.push([el, f]);
+        return el;
+      }
+      default:
+        console.warn('Unknown settings field type:', f.type);
+        return null;
+    }
   }
 
-  _sectionCircularOptions(def) {
-    const cfg = def.config;
+  /** Zones: a bar with draggable boundaries above the precise list. */
+  _zones(cfg, key, opts) {
+    if (!cfg[key]) cfg[key] = [];
+    const box = document.createElement('div');
+    const barHost = document.createElement('div');
+    box.appendChild(barHost);
+    const list = this._listEditor(cfg, key, { ...opts, onChange: () => drawBar() });
+    box.appendChild(list);
 
-    // ── Dial shape ──────────────────────────────────────────────
-    const sec = this._section('Dial Shape');
-    sec.appendChild(this._row('Style',
-      this._selectInput(
-        [['oem','OEM (navy/chrome)'],['minimal','Minimal (flat arc)'],['retro','Retro (classic)']],
-        cfg.style ?? 'oem',
-        v => { cfg.style = v; }),
-      'Overall visual theme for this gauge.'));
-    sec.appendChild(this._rowUnit(def));
-    sec.appendChild(this._row('Start°',
-      this._numberInput(cfg.start_angle ?? 225, v => { cfg.start_angle = Math.max(0, Math.min(360, v)); }, { step: 1, min: 0, max: 360 }),
-      'Where the scale begins, in degrees. 0° = 3 o\'clock, 90° = 6 o\'clock, 180° = 9 o\'clock. Default 225° starts at bottom-left like a car speedo.'));
-    sec.appendChild(this._row('Sweep°',
-      this._numberInput(cfg.sweep_angle ?? 270, v => { cfg.sweep_angle = Math.max(10, Math.min(360, v)); }, { step: 1, min: 10, max: 360 }),
-      'How far the arc spans from start to end, in degrees. 270° is a ¾ circle (typical gauge). 360° makes a full circle.'));
+    const drawBar = () => {
+      barHost.replaceChildren();
+      const zones = cfg[key];
+      const lo = cfg.min ?? Math.min(0, ...zones.map(z => z.min));
+      const hi = cfg.max ?? Math.max(100, ...zones.map(z => z.max));
+      const span = (hi - lo) || 1;
+      const pct = (v) => Math.max(0, Math.min(100, ((v - lo) / span) * 100));
 
-    // ── Face image ───────────────────────────────────────────────
-    const faceSec = this._section('Face Image');
+      const bar = document.createElement('div');
+      bar.className = 'zone-bar';
+      const track = document.createElement('div');
+      track.className = 'zone-track';
+      track.style.background = 'var(--ed-line)';
+      for (const z of zones) {
+        const seg = document.createElement('div');
+        seg.style.cssText = `position:absolute;top:0;bottom:0;left:${pct(z.min)}%;width:${Math.max(0, pct(z.max) - pct(z.min))}%;background:${z.color}`;
+        track.appendChild(seg);
+      }
+      track.style.position = 'absolute';
+      bar.appendChild(track);
 
-    // Current image row
-    const imgRow = document.createElement('div');
-    imgRow.className = 'prop-row';
-    imgRow.style.alignItems = 'center';
+      // One handle per boundary where two zones meet
+      zones.forEach((z, i) => {
+        const next = zones[i + 1];
+        if (!next || Math.abs(next.min - z.max) > span * 0.0005) return;
+        const h = document.createElement('div');
+        h.className = 'zone-handle';
+        h.style.left = `${pct(z.max)}%`;
+        h.title = `${z.max}`;
+        h.addEventListener('pointerdown', (e) => {
+          e.preventDefault();
+          h.setPointerCapture(e.pointerId);
+          h.classList.add('drag');
+          const rect = bar.getBoundingClientRect();
+          const move = (ev) => {
+            const raw = lo + ((ev.clientX - rect.left) / rect.width) * span;
+            const step = span > 50 ? 1 : span > 5 ? 0.5 : 0.1;
+            let v = Math.round(raw / step) * step;
+            v = Math.max(z.min + step, Math.min(next.max - step, v));
+            z.max = next.min = Math.round(v * 100) / 100;
+            h.style.left = `${pct(z.max)}%`;
+            h.title = `${z.max}`;
+          };
+          const up = () => {
+            h.classList.remove('drag');
+            h.removeEventListener('pointermove', move);
+            h.removeEventListener('pointerup', up);
+            this._emit();
+            drawBar();
+            list.redraw?.();
+          };
+          h.addEventListener('pointermove', move);
+          h.addEventListener('pointerup', up);
+        });
+        bar.appendChild(h);
+      });
+      barHost.appendChild(bar);
 
-    const imgLbl = document.createElement('label');
-    imgLbl.textContent = cfg.face_image
-      ? cfg.face_image.split('/').pop()
-      : 'None';
-    imgLbl.style.cssText = 'font-size:11px; color:rgba(255,255,255,0.5); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;';
+      const scale = document.createElement('div');
+      scale.className = 'zone-scale';
+      scale.innerHTML = `<span>${lo}</span><span>${hi}</span>`;
+      barHost.appendChild(scale);
+    };
+    drawBar();
+    return box;
+  }
 
-    const uploadBtn = document.createElement('button');
-    uploadBtn.className    = 'tb-btn';
-    uploadBtn.textContent  = 'Upload';
-    uploadBtn.style.cssText = 'padding:3px 10px; font-size:11px;';
+  /** Editable list of { color, ...numeric fields } rows: zones and thresholds. */
+  _listEditor(cfg, key, { title, addLabel, blank, fields, onChange }) {
+    if (!cfg[key]) cfg[key] = [];
+    const box = document.createElement('div');
+    if (title) {
+      const t = document.createElement('div');
+      t.className = 'prop-section-title';
+      t.style.marginTop = '6px';
+      t.textContent = title;
+      box.appendChild(t);
+    }
+    const rows = document.createElement('div');
+    box.appendChild(rows);
 
-    const removeBtn = document.createElement('button');
-    removeBtn.className    = 'tb-btn danger';
-    removeBtn.textContent  = '✕';
-    removeBtn.style.cssText = 'padding:3px 8px; font-size:11px;';
-    removeBtn.style.display = cfg.face_image ? '' : 'none';
-    removeBtn.title = 'Remove face image';
+    const draw = () => {
+      rows.innerHTML = '';
+      cfg[key].forEach((item, i) => {
+        const row = document.createElement('div');
+        row.className = 'zone-row';
+        row.appendChild(this._colorInput(item.color, v => { item.color = v; onChange?.(); }));
+        fields.forEach((k, n) => {
+          if (n > 0) {
+            const dash = document.createElement('span');
+            dash.textContent = '–';
+            dash.style.color = 'var(--fg-dim)';
+            row.appendChild(dash);
+          }
+          const inp = document.createElement('input');
+          inp.type = 'number'; inp.value = item[k];
+          inp.className = 'zone-num';
+          inp.addEventListener('input', () => { item[k] = parseFloat(inp.value); this._emit(); onChange?.(); });
+          row.appendChild(inp);
+        });
+        const del = document.createElement('button');
+        del.className = 'zone-del';
+        del.textContent = '×';
+        del.addEventListener('click', () => { cfg[key].splice(i, 1); this._emit(); draw(); onChange?.(); });
+        row.appendChild(del);
+        rows.appendChild(row);
+      });
+    };
+    draw();
 
-    const fileInput = document.createElement('input');
-    fileInput.type   = 'file';
-    fileInput.accept = 'image/jpeg,image/png,image/webp,image/gif,image/svg+xml';
-    fileInput.style.display = 'none';
+    const add = document.createElement('button');
+    add.className = 'btn-add-zone';
+    add.textContent = addLabel;
+    add.addEventListener('click', () => {
+      cfg[key].push(blank(cfg[key][cfg[key].length - 1]));
+      this._emit(); draw(); onChange?.();
+    });
+    box.appendChild(add);
+    box.redraw = draw;
+    return box;
+  }
 
-    uploadBtn.addEventListener('click', () => fileInput.click());
-    fileInput.addEventListener('change', async () => {
-      const file = fileInput.files[0];
-      if (!file) return;
-      uploadBtn.textContent  = 'Uploading…';
-      uploadBtn.disabled     = true;
+  /** Image upload row. get() reads the stored asset URL; set(url | undefined) stores or clears it. */
+  _imageField(get, set, labelText) {
+    const row = document.createElement('div');
+    row.className = 'prop-row';
+    row.style.alignItems = 'center';
+
+    const name = document.createElement('label');
+    name.textContent = get() ? get().split('/').pop() : 'None';
+    name.className = 'prop-filename';
+
+    const upload = document.createElement('button');
+    upload.className = 'tb-btn';
+    upload.textContent = 'Upload';
+    upload.style.cssText = 'padding:3px 10px; font-size:11px;';
+
+    const remove = document.createElement('button');
+    remove.className = 'tb-btn danger';
+    remove.textContent = '✕';
+    remove.title = 'Remove image';
+    remove.style.cssText = 'padding:3px 8px; font-size:11px;';
+    remove.style.display = get() ? '' : 'none';
+
+    const file = document.createElement('input');
+    file.type = 'file';
+    file.accept = 'image/jpeg,image/png,image/webp,image/gif,image/svg+xml';
+    file.style.display = 'none';
+
+    upload.addEventListener('click', () => file.click());
+    file.addEventListener('change', async () => {
+      const picked = file.files[0];
+      if (!picked) return;
+      upload.textContent = 'Uploading…';
+      upload.disabled = true;
       try {
         const fd = new FormData();
-        fd.append('file', file);
-        const res  = await authFetch('/api/assets', { method: 'POST', body: fd });
+        fd.append('file', picked);
+        const res = await authFetch('/api/assets', { method: 'POST', body: fd });
         if (!res.ok) throw new Error(await res.text());
         const data = await res.json();
-        cfg.face_image      = data.url;
-        imgLbl.textContent  = data.name;
-        removeBtn.style.display = '';
+        set(data.url);
+        name.textContent = data.name;
+        remove.style.display = '';
         this._emit();
       } catch (err) {
         alert(`Upload failed: ${err.message}`);
       } finally {
-        uploadBtn.textContent = 'Upload';
-        uploadBtn.disabled    = false;
-        fileInput.value       = '';
+        upload.textContent = 'Upload';
+        upload.disabled = false;
+        file.value = '';
       }
     });
-
-    removeBtn.addEventListener('click', () => {
-      cfg.face_image          = undefined;
-      imgLbl.textContent      = 'None';
-      removeBtn.style.display = 'none';
+    remove.addEventListener('click', () => {
+      set(undefined);
+      name.textContent = 'None';
+      remove.style.display = 'none';
       this._emit();
     });
 
-    imgRow.append(imgLbl, uploadBtn, removeBtn, fileInput);
-    faceSec.appendChild(imgRow);
-
-    // ── Tick marks ───────────────────────────────────────────────
-    const tickSec = this._section('Tick Marks');
-    tickSec.appendChild(this._row('Style',
-      this._selectInput(
-        [['lines','Lines'],['dots','Dots'],['major_only','Major only'],['none','None']],
-        cfg.tick_style ?? 'lines',
-        v => { cfg.tick_style = v; }),
-      'Lines: classic inward-pointing marks. Dots: circular pips. Major only: skip the minor subdivisions. None: hide all ticks.'));
-    tickSec.appendChild(this._colorOrAutoRow('Color',
-      cfg.tick_color ?? null,
-      'Custom tick colour. "Auto" uses the white default that matches each gauge theme.',
-      '#e0e0e0',
-      v => { cfg.tick_color = v || undefined; }));
-
-    // ── Labels ───────────────────────────────────────────────────
-    const lblSec = this._section('Numbers');
-    lblSec.appendChild(this._row('Style',
-      this._selectInput(
-        [['standard','All'],['ends_only','Min & max only'],['none','None']],
-        cfg.label_style ?? 'standard',
-        v => { cfg.label_style = v; }),
-      'Which numeric labels to show around the dial. "All" prints every major interval. "Min & max only" keeps it clean with just the two end values.'));
-    lblSec.appendChild(this._colorOrAutoRow('Color',
-      cfg.label_color ?? null,
-      'Custom colour for the numeric labels. "Auto" uses the theme default.',
-      '#e0e0e0',
-      v => { cfg.label_color = v || undefined; }));
-
-    // ── Needle ───────────────────────────────────────────────────
-    const needleSec = this._section('Needle');
-    needleSec.appendChild(this._row('Style',
-      this._selectInput(
-        [['classic','Classic (line)'],['thin','Thin (fine line)'],['arrow','Arrow'],['blade','Blade (tapered)']],
-        cfg.needle_style ?? 'classic',
-        v => { cfg.needle_style = v; }),
-      'Classic: standard line with a rounded end. Thin: hairline variant. Arrow: line with an arrowhead at the tip. Blade: teardrop shape, wide at the hub and tapered to a point.'));
-    needleSec.appendChild(this._colorOrAutoRow('Color',
-      cfg.needle_color ?? null,
-      'Custom needle colour. "Auto" uses the theme default (white for OEM/Minimal, red for Retro).',
-      '#f0f0f0',
-      v => { cfg.needle_color = v || undefined; }));
-
-    // Wrap all sub-sections and return
-    const wrapper = document.createDocumentFragment();
-    wrapper.append(sec, faceSec, tickSec, lblSec, needleSec);
-    return wrapper;
-  }
-
-  _sectionNumericOptions(def) {
-    const sec  = this._section('Numeric Options');
-    const cfg  = def.config;
-    sec.appendChild(this._rowUnit(def));
-    sec.appendChild(this._row('Font',
-      this._selectInput(
-        [['rajdhani','Rajdhani'],['arial','Arial'],['impact','Impact'],['mono','Monospace']],
-        cfg.font_family ?? 'rajdhani',
-        v => { cfg.font_family = v; })));
-    sec.appendChild(this._row('Decimals',
-      this._numberInput(cfg.decimals ?? 0, v => { cfg.decimals = Math.max(0, Math.round(v)); }, { min: 0, step: 1 }),
-      'How many decimal places to show. 0 = whole numbers, 1 = one decimal place (e.g. 14.4V).'));
-    sec.appendChild(this._row('Size',
-      this._numberInput(cfg.font_size_ratio ?? 0.4, v => { cfg.font_size_ratio = v; }, { step: 0.05 }),
-      'Font size relative to the gauge height. 0.4 = 40% of the box height. Increase to fill more of the space.'));
-    sec.appendChild(this._row('Color',
-      this._colorInput(cfg.color ?? '#e0e0e0', v => { cfg.color = v; }),
-      'The colour of the displayed number.'));
-    sec.appendChild(this._row('BG Box',
-      this._selectInput(
-        [['on','Show'],['off','Hide']],
-        (cfg.panel_bg === false) ? 'off' : 'on',
-        v => { cfg.panel_bg = (v === 'on'); }),
-      'Show or hide the dark background rectangle behind the number. Helps readability on busy backgrounds.'));
-
-    // Thresholds
-    if (!cfg.thresholds) cfg.thresholds = [];
-    const thSec = document.createElement('div');
-    thSec.style.marginTop = '6px';
-    const thTitle = document.createElement('div');
-    thTitle.className = 'prop-section-title';
-    thTitle.textContent = 'Thresholds (≤ max → color)';
-    thSec.appendChild(thTitle);
-
-    const renderTh = () => {
-      while (thSec.children.length > 1) thSec.removeChild(thSec.lastChild);
-      cfg.thresholds.forEach((t, i) => {
-        const row = document.createElement('div');
-        row.className = 'zone-row';
-        const col = this._colorInput(t.color, v => { t.color = v; this._emit(); });
-        const mx  = document.createElement('input');
-        mx.type = 'number'; mx.value = t.max;
-        mx.style.cssText = 'width:66px;background:#12141e;color:#e0e0e0;border:1px solid rgba(255,255,255,0.15);border-radius:4px;padding:2px 5px;font-family:var(--font-mono);font-size:11px;';
-        mx.addEventListener('input', () => { t.max = parseFloat(mx.value); this._emit(); });
-        const del = document.createElement('button');
-        del.className = 'zone-del'; del.textContent = '×';
-        del.addEventListener('click', () => { cfg.thresholds.splice(i, 1); this._emit(); renderTh(); });
-        row.append(col, mx, del);
-        thSec.appendChild(row);
-      });
-      const addBtn = document.createElement('button');
-      addBtn.className = 'btn-add-zone'; addBtn.textContent = '+ Add Threshold';
-      addBtn.addEventListener('click', () => {
-        cfg.thresholds.push({ max: 100, color: '#00e676' });
-        this._emit(); renderTh();
-      });
-      thSec.appendChild(addBtn);
-    };
-    renderTh();
-    sec.appendChild(thSec);
-    return sec;
-  }
-
-  _sectionIndicatorOptions(def) {
-    const sec = this._section('Indicator');
-    const cfg = def.config;
-
-    const ICONS = [
-      ['left_turn',  'Left Turn'],   ['right_turn',  'Right Turn'],
-      ['high_beam',  'High Beam'],   ['low_beam',    'Low Beam'],
-      ['mil',        'Check Engine'],['oil',         'Oil Pressure'],
-      ['coolant',    'Coolant Temp'],['abs',         'ABS'],
-      ['battery',    'Battery'],     ['glow',        'Glow Plug'],
-      ['reverse',    'Reverse'],     ['boost_warn',  'Boost Warning'],
-      ['body',       'Body DTC'],    ['network',     'Network DTC'],
-      ['trans',      'Transmission'],
-    ];
-
-    sec.appendChild(this._row('Icon',
-      this._selectInput(ICONS, cfg.id ?? 'mil',
-        v => { cfg.id = v; }),
-      'The warning symbol to display. Pick one that matches what this indicator monitors.'));
-
-    // Signal — always a select so it's clearly interactive.
-    const sigs  = this._signals ?? [];
-    const cur   = cfg.signal ?? '';
-    const opts  = [];
-    if (!sigs.includes(cur)) opts.push([cur, cur || '— pick signal —']);
-    sigs.forEach(s => opts.push([s, s]));
-    if (opts.length === 0) opts.push(['', '— no signals available —']);
-
-    sec.appendChild(this._row('Signal',
-      this._selectInput(opts, cur,
-        v => { cfg.signal = v; def.signal = v; this._updateTriggerSummary(summary, cfg); }),
-      'The data bus signal to watch. The indicator activates when this signal meets the trigger condition.'));
-
-    sec.appendChild(this._row('Color',
-      this._colorInput(cfg.color ?? '#ffa726', v => { cfg.color = v; }),
-      'The colour the icon glows when active. Red for critical warnings, amber for cautions, green for status lights.'));
-
-    sec.appendChild(this._row('Trigger',
-      this._selectInput(
-        [['truthy','Non-zero'],['above','Above threshold'],['below','Below threshold']],
-        cfg.trigger ?? 'truthy',
-        v => { cfg.trigger = v === 'truthy' ? undefined : v; this._render(); this._updateTriggerSummary(summary, cfg); }),
-      'When to light up. "Non-zero" activates on any true/active signal. "Above/Below threshold" activates when the value crosses a number you set.'));
-
-    if (cfg.trigger === 'above' || cfg.trigger === 'below') {
-      sec.appendChild(this._row('Threshold',
-        this._numberInput(cfg.threshold ?? 0, v => { cfg.threshold = v; this._updateTriggerSummary(summary, cfg); }, { step: 1 }),
-        'The value the signal must cross to activate the indicator (e.g. 10 for "below 10V").'));
+    if (labelText) {
+      const lbl = document.createElement('label');
+      lbl.textContent = labelText;
+      row.append(lbl, name, upload, remove, file);
+      return row;
     }
-
-    // Live plain-English summary of what will trigger this indicator
-    const summary = document.createElement('div');
-    summary.className = 'indicator-summary';
-    this._updateTriggerSummary(summary, cfg);
-    sec.appendChild(summary);
-
-    return sec;
-  }
-
-  _updateTriggerSummary(el, cfg) {
-    const sig = cfg.signal || '?';
-    const thr = cfg.threshold ?? 0;
-    let msg;
-    if (cfg.trigger === 'above') {
-      msg = `Lights up when <b>${sig}</b> &gt; <b>${thr}</b>`;
-    } else if (cfg.trigger === 'below') {
-      msg = `Lights up when <b>${sig}</b> &lt; <b>${thr}</b>`;
-    } else {
-      msg = `Lights up when <b>${sig}</b> is active (non-zero)`;
-    }
-    el.innerHTML = msg;
+    row.append(name, upload, remove, file);
+    return row;
   }
 }

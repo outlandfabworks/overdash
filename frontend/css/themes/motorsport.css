@@ -1,0 +1,26 @@
+/* Motorsport: neon arcs with glow and a needle. Closest to the old look. */
+:root {
+  --bg:        #05080a;
+  --bar-bg:    #05080a;
+  --panel:     #0b110e;
+  --panel-2:   #101a15;
+  --line:      #1b2a22;
+  --fg:        #d9ffe9;
+  --fg-dim:    #8fb9a0;
+
+  --accent:    #2bff88;
+  --ok:        #2bff88;
+  --warn:      #ffb02e;
+  --crit:      #ff4d4d;
+
+  --track:      #12201a;
+  --tick-major: #9fd8b5;
+  --tick-minor: #3f6652;
+  --label:      #9fd8b5;
+  --needle:     #2bff88;
+
+  --gauge-style:  instrument;
+  --gauge-needle: 1;
+  --gauge-glow:   0.05;
+  --font-ui:      'Rajdhani', 'Courier New', monospace;
+}

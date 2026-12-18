@@ -1,0 +1,26 @@
+/* Analog: physical-dial look. Uses the classic "retro" circular style. */
+:root {
+  --bg:        #14110c;
+  --bar-bg:    #14110c;
+  --panel:     #1d1912;
+  --panel-2:   #26211a;
+  --line:      #34301f;
+  --fg:        #f2e9d3;
+  --fg-dim:    #b9ad90;
+
+  --accent:    #e8a33d;
+  --ok:        #7fbf6a;
+  --warn:      #e8a33d;
+  --crit:      #d9442f;
+
+  --track:      #2b261c;
+  --tick-major: #f2e9d3;
+  --tick-minor: #8a8063;
+  --label:      #f2e9d3;
+  --needle:     #e82010;
+
+  --gauge-style:  retro;
+  --gauge-needle: 1;
+  --gauge-glow:   0;
+  --font-ui:      'Rajdhani', 'Courier New', monospace;
+}

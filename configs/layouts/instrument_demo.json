@@ -1,0 +1,152 @@
+{
+  "meta": {
+    "name": "TDI Discovery (Instrument)",
+    "theme": "instrument",
+    "font": "monospace"
+  },
+  "grid": {
+    "columns": 12,
+    "rows": 8,
+    "gap_px": 8
+  },
+  "gauges": [
+    {
+      "id": "tach",
+      "type": "circular",
+      "signal": "engine_rpm",
+      "grid": {
+        "col": 0,
+        "row": 0,
+        "colspan": 4,
+        "rowspan": 8
+      },
+      "config": {
+        "label": "RPM x1000",
+        "min": 0,
+        "max": 5,
+        "start_angle": 135,
+        "sweep_angle": 270,
+        "major_ticks": 5,
+        "minor_ticks": 5,
+        "zones": [
+          {
+            "min": 0,
+            "max": 3.5,
+            "color": "#3ddc97"
+          },
+          {
+            "min": 3.5,
+            "max": 4.5,
+            "color": "#ffb02e"
+          },
+          {
+            "min": 4.5,
+            "max": 5,
+            "color": "#ff5d4f"
+          }
+        ],
+        "unit_conversion": 0.001,
+        "decimals": 1
+      }
+    },
+    {
+      "id": "speedo",
+      "type": "circular",
+      "signal": "vehicle_speed",
+      "grid": {
+        "col": 8,
+        "row": 0,
+        "colspan": 4,
+        "rowspan": 8
+      },
+      "config": {
+        "label": "MPH",
+        "min": 0,
+        "max": 120,
+        "start_angle": 135,
+        "sweep_angle": 270,
+        "major_ticks": 6,
+        "minor_ticks": 4,
+        "unit_conversion": 0.621371,
+        "zones": [
+          {
+            "min": 0,
+            "max": 80,
+            "color": "#3ddc97"
+          },
+          {
+            "min": 80,
+            "max": 100,
+            "color": "#ffb02e"
+          },
+          {
+            "min": 100,
+            "max": 120,
+            "color": "#ff5d4f"
+          }
+        ]
+      }
+    },
+    {
+      "id": "gear",
+      "type": "numeric",
+      "signal": "trans_current_gear_label",
+      "grid": {
+        "col": 4,
+        "row": 0,
+        "colspan": 4,
+        "rowspan": 2
+      },
+      "config": {
+        "label": "GEAR",
+        "unit": ""
+      }
+    },
+    {
+      "id": "coolant",
+      "type": "numeric",
+      "signal": "coolant_temp",
+      "grid": {
+        "col": 4,
+        "row": 2,
+        "colspan": 4,
+        "rowspan": 2
+      },
+      "config": {
+        "label": "COOLANT",
+        "unit": "\u00b0C"
+      }
+    },
+    {
+      "id": "boost",
+      "type": "numeric",
+      "signal": "intake_map",
+      "grid": {
+        "col": 4,
+        "row": 4,
+        "colspan": 4,
+        "rowspan": 2
+      },
+      "config": {
+        "label": "MAP",
+        "unit": "kPa"
+      }
+    },
+    {
+      "id": "batt",
+      "type": "numeric",
+      "signal": "battery_voltage",
+      "grid": {
+        "col": 4,
+        "row": 6,
+        "colspan": 4,
+        "rowspan": 2
+      },
+      "config": {
+        "label": "BATTERY",
+        "unit": "V",
+        "decimals": 1
+      }
+    }
+  ]
+}
